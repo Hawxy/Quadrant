@@ -254,7 +254,9 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     public void SetBitrate(long bitrateBps)
     {
         SetRateControl(bitrateBps);
-        _rateControlChanged = true;
+
+        // The first frame starts with the new rate control; Intel drivers drop a first frame flagged as changing it.
+        _rateControlChanged = _frameNumber > 0;
     }
 
     /// <summary>

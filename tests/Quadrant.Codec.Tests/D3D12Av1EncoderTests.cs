@@ -63,6 +63,21 @@ public class D3D12Av1EncoderTests
     }
 
     [Test]
+    public async Task A_bitrate_set_before_the_first_frame_still_encodes_it()
+    {
+        using var gpu = TestGpu.Open();
+        using var encoder = gpu.CreateEncoder(depth: 1);
+        encoder.SetBitrate(12_000_000);
+
+        var frame = encoder.Encode(gpu.Inputs[0], forceKeyFrame: true);
+        await Assert.That(frame.IsKeyFrame).IsTrue();
+        await Assert.That(frame.TileCount).IsEqualTo(1);
+
+        encoder.SetBitrate(6_000_000);
+        await Assert.That(encoder.Encode(gpu.Inputs[1]).TileCount).IsEqualTo(1);
+    }
+
+    [Test]
     public async Task Steady_state_encoding_does_not_allocate()
     {
         using var gpu = TestGpu.Open();
