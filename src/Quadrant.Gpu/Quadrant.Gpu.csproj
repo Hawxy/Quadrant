@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
-    <ProjectReference Include="..\Quadrant.Core\Quadrant.Core.csproj" />
     <ProjectReference Include="..\Quadrant.Interop\Quadrant.Interop.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="D3D12AgilitySdkVersion" Value="$([System.Version]::Parse('$(D3D12AgilityVersion)').Minor)" />
   </ItemGroup>
 </Project>

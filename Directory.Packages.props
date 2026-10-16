@@ -1,9 +1,13 @@
 <Project>
+  <PropertyGroup>
+    <!-- The minor version is the Agility SDK version passed to D3D12; Quadrant.Gpu embeds it. -->
+    <D3D12AgilityVersion>1.619.6</D3D12AgilityVersion>
+  </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="DirectNAot" Version="1.7.0" />
     <PackageVersion Include="DirectNAot.Extensions" Version="1.7.0" />
     <PackageVersion Include="Microsoft.Windows.CsWin32" Version="0.3.363" />
-    <PackageVersion Include="Microsoft.Direct3D.D3D12" Version="1.619.6" />
+    <PackageVersion Include="Microsoft.Direct3D.D3D12" Version="$(D3D12AgilityVersion)" />
     <PackageVersion Include="TUnit" Version="1.75.0" />
   </ItemGroup>
 </Project>

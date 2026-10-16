@@ -3,15 +3,6 @@ namespace Quadrant.Codec.Av1;
 /// <summary>What a D3D12 video device reports for AV1 Main profile encoding.</summary>
 public sealed class Av1EncoderCapabilities
 {
-    private static readonly D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE[] RateControlModes =
-    [
-        D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP,
-        D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR,
-        D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_VBR,
-        D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_QVBR,
-        D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_ABSOLUTE_QP_MAP,
-    ];
-
     public bool CodecSupported { get; private init; }
 
     public bool MainProfileSupported { get; private init; }
@@ -65,10 +56,13 @@ public sealed class Av1EncoderCapabilities
         var configSupport = new D3D12_FEATURE_DATA_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT { Codec = av1, Profile = profileDesc };
         configSupport.CodecSupportLimits.DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION_SUPPORT);
         configSupport.CodecSupportLimits.Anonymous.pAV1Support = (nint)(&av1Support);
-        var configOk = Check(video, D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT, ref configSupport) && configSupport.IsSupported;
+        if (!Check(video, D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT, ref configSupport) || !configSupport.IsSupported)
+            av1Support = default;
+
+        var maxLevelSetting = LevelSetting(&maxLevel);
 
         var rateControl = new List<D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE>();
-        foreach (var mode in RateControlModes)
+        foreach (var mode in Enum.GetValues<D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE>())
         {
             var data = new D3D12_FEATURE_DATA_VIDEO_ENCODER_RATE_CONTROL_MODE { Codec = av1, RateControlMode = mode };
             if (Check(video, D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_RATE_CONTROL_MODE, ref data) && data.IsSupported)
@@ -79,7 +73,7 @@ public sealed class Av1EncoderCapabilities
         {
             Codec = av1,
             Profile = profileDesc,
-            Level = LevelSetting(&maxLevel),
+            Level = maxLevelSetting,
             IntraRefreshMode = D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE.D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE_ROW_BASED,
         };
         var rowIntraRefresh = Check(video, D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_INTRA_REFRESH_MODE, ref intraRefresh) && intraRefresh.IsSupported;
@@ -91,7 +85,7 @@ public sealed class Av1EncoderCapabilities
             {
                 Codec = av1,
                 Profile = profileDesc,
-                Level = LevelSetting(&maxLevel),
+                Level = maxLevelSetting,
                 SubregionMode = mode,
             };
             if (Check(video, D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE, ref data) && data.IsSupported)
@@ -104,16 +98,22 @@ public sealed class Av1EncoderCapabilities
             MainProfileSupported = true,
             MinLevel = minLevel,
             MaxLevel = maxLevel,
-            SupportedFeatures = configOk ? av1Support.SupportedFeatureFlags : default,
-            RequiredFeatures = configOk ? av1Support.RequiredFeatureFlags : default,
-            PostEncodeValues = configOk ? av1Support.PostEncodeValuesFlags : default,
-            MaxTemporalLayers = configOk ? av1Support.MaxTemporalLayers : 0,
-            Nv12Input = SupportsInput(video, profileDesc, DXGI_FORMAT.DXGI_FORMAT_NV12),
-            P010Input = SupportsInput(video, profileDesc, DXGI_FORMAT.DXGI_FORMAT_P010),
+            SupportedFeatures = av1Support.SupportedFeatureFlags,
+            RequiredFeatures = av1Support.RequiredFeatureFlags,
+            PostEncodeValues = av1Support.PostEncodeValuesFlags,
+            MaxTemporalLayers = av1Support.MaxTemporalLayers,
+            Nv12Input = SupportsInput(DXGI_FORMAT.DXGI_FORMAT_NV12),
+            P010Input = SupportsInput(DXGI_FORMAT.DXGI_FORMAT_P010),
             SupportedRateControlModes = rateControl,
             RowIntraRefresh = rowIntraRefresh,
             SupportedSubregionModes = subregionModes,
         };
+
+        bool SupportsInput(DXGI_FORMAT format)
+        {
+            var data = new D3D12_FEATURE_DATA_VIDEO_ENCODER_INPUT_FORMAT { Codec = av1, Profile = profileDesc, Format = format };
+            return Check(video, D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_INPUT_FORMAT, ref data) && data.IsSupported;
+        }
     }
 
     private static unsafe D3D12_VIDEO_ENCODER_LEVEL_SETTING LevelSetting(D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS* level)
@@ -121,17 +121,6 @@ public sealed class Av1EncoderCapabilities
         var setting = new D3D12_VIDEO_ENCODER_LEVEL_SETTING { DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS) };
         setting.Anonymous.pAV1LevelSetting = (nint)level;
         return setting;
-    }
-
-    private static bool SupportsInput(ID3D12VideoDevice video, D3D12_VIDEO_ENCODER_PROFILE_DESC profile, DXGI_FORMAT format)
-    {
-        var data = new D3D12_FEATURE_DATA_VIDEO_ENCODER_INPUT_FORMAT
-        {
-            Codec = D3D12_VIDEO_ENCODER_CODEC.D3D12_VIDEO_ENCODER_CODEC_AV1,
-            Profile = profile,
-            Format = format,
-        };
-        return Check(video, D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_INPUT_FORMAT, ref data) && data.IsSupported;
     }
 
     private static unsafe bool Check<T>(ID3D12VideoDevice video, D3D12_FEATURE_VIDEO feature, ref T data)

@@ -1,45 +1,54 @@
+using System.Reflection;
+
 namespace Quadrant.Gpu;
 
-/// <summary>Creates D3D12 devices, preferring the Agility SDK shipped in the application's D3D12 folder.</summary>
+/// <summary>Creates D3D12 devices from the Agility SDK shipped in the application's D3D12 folder.</summary>
 public static class D3D12Device
 {
-    private const string AgilityRelativePath = ".\\D3D12\\";
+    private static readonly string AgilityFolder = Path.Combine(AppContext.BaseDirectory, "D3D12") + Path.DirectorySeparatorChar;
 
-    /// <param name="UsesAgilitySdk">True when the device came from the bundled Agility SDK rather than the OS runtime.</param>
-    public readonly record struct Created(IComObject<ID3D12Device> Device, bool UsesAgilitySdk);
+    private static readonly Lazy<(IComObject<ID3D12DeviceFactory>? Factory, HRESULT Result)> AgilityFactory = new(CreateAgilityFactory);
 
-    public static Created Create(GpuAdapter adapter, D3D_FEATURE_LEVEL minimumFeatureLevel = D3D_FEATURE_LEVEL.D3D_FEATURE_LEVEL_12_0)
+    /// <summary>Agility SDK version this build ships, taken from the Microsoft.Direct3D.D3D12 package version.</summary>
+    public static uint AgilitySdkVersion { get; } = uint.Parse(
+        typeof(D3D12Device).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(a => a.Key == "D3D12AgilitySdkVersion").Value!,
+        System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <param name="AgilityResult">Outcome of the Agility SDK device creation; a failure means the device is the OS inbox runtime.</param>
+    public readonly record struct Created(IComObject<ID3D12Device> Device, HRESULT AgilityResult)
     {
-        var adapterPtr = ComInterop.Pointer(adapter.Adapter.Object);
-        if (TryCreateWithAgility(adapterPtr, minimumFeatureLevel, out var device))
-            return new Created(device, true);
-
-        Functions.D3D12CreateDevice(adapterPtr, minimumFeatureLevel, typeof(ID3D12Device).GUID, out var devicePtr).ThrowOnError();
-        return new Created(ComInterop.Wrap<ID3D12Device>(devicePtr), false);
+        public bool UsesAgilitySdk => AgilityResult.IsSuccess;
     }
 
-    private static bool TryCreateWithAgility(nint adapterPtr, D3D_FEATURE_LEVEL featureLevel, out IComObject<ID3D12Device> device)
+    /// <param name="allowInboxFallback">Use the OS runtime when the Agility SDK cannot create the device, instead of throwing.</param>
+    public static Created Create(GpuAdapter adapter, bool allowInboxFallback = false, D3D_FEATURE_LEVEL minimumFeatureLevel = D3D_FEATURE_LEVEL.D3D_FEATURE_LEVEL_12_0)
     {
-        device = null!;
-        if (!File.Exists(Path.Combine(AppContext.BaseDirectory, "D3D12", "D3D12Core.dll")))
-            return false;
+        var (factory, hr) = AgilityFactory.Value;
+        if (factory is not null)
+        {
+            hr = factory.Object.CreateDevice(adapter.Adapter.ToComInstanceNoAddRef(), minimumFeatureLevel, typeof(ID3D12Device).GUID, out var devicePtr);
+            if (hr.IsSuccess)
+                return new Created(ComInterop.Wrap<ID3D12Device>(devicePtr), hr);
+        }
 
-        if (Functions.D3D12GetInterface(Constants.CLSID_D3D12SDKConfiguration, typeof(ID3D12SDKConfiguration1).GUID, out var configPtr).IsError)
-            return false;
+        if (!allowInboxFallback)
+            throw new InvalidOperationException($"Agility SDK {AgilitySdkVersion} could not create a device from '{AgilityFolder}': {hr}", hr.GetException());
+
+        return new Created(D3D12Functions.D3D12CreateDevice<ID3D12Device>(adapter.Adapter.Object, minimumFeatureLevel), hr);
+    }
+
+    private static (IComObject<ID3D12DeviceFactory>?, HRESULT) CreateAgilityFactory()
+    {
+        var hr = Functions.D3D12GetInterface(Constants.CLSID_D3D12SDKConfiguration, typeof(ID3D12SDKConfiguration1).GUID, out var configPtr);
+        if (hr.IsError)
+            return (null, hr);
 
         using var config = ComInterop.Wrap<ID3D12SDKConfiguration1>(configPtr);
-        var path = Marshal.StringToHGlobalAnsi(AgilityRelativePath);
+        var path = Marshal.StringToHGlobalAnsi(AgilityFolder);
         try
         {
-            if (config.Object.CreateDeviceFactory(Constants.D3D12_SDK_VERSION, new PSTR(path), typeof(ID3D12DeviceFactory).GUID, out var factoryPtr).IsError)
-                return false;
-
-            using var factory = ComInterop.Wrap<ID3D12DeviceFactory>(factoryPtr);
-            if (factory.Object.CreateDevice(adapterPtr, featureLevel, typeof(ID3D12Device).GUID, out var devicePtr).IsError)
-                return false;
-
-            device = ComInterop.Wrap<ID3D12Device>(devicePtr);
-            return true;
+            hr = config.Object.CreateDeviceFactory(AgilitySdkVersion, new PSTR(path), typeof(ID3D12DeviceFactory).GUID, out var factoryPtr);
+            return hr.IsSuccess ? (ComInterop.Wrap<ID3D12DeviceFactory>(factoryPtr), hr) : (null, hr);
         }
         finally
         {

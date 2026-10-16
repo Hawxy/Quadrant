@@ -1,16 +1,14 @@
 <Project>
-  <!-- Shared settings for executables that create D3D12 devices: pick the RID from the platform and ship the Agility SDK. -->
+  <!-- Shared settings for executables that create D3D12 devices. The runtime identifier is the single source of the
+       target architecture (pass -r win-arm64 to cross-build); it selects which Agility SDK binaries ship in D3D12\. -->
   <PropertyGroup>
-    <QuadrantArch Condition="'$(Platform)' == 'ARM64'">arm64</QuadrantArch>
-    <QuadrantArch Condition="'$(QuadrantArch)' == ''">x64</QuadrantArch>
-    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-$(QuadrantArch)</RuntimeIdentifier>
-    <SelfContained Condition="'$(SelfContained)' == ''">false</SelfContained>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</RuntimeIdentifier>
+    <QuadrantArch>x64</QuadrantArch>
+    <QuadrantArch Condition="$(RuntimeIdentifier.EndsWith('-arm64'))">arm64</QuadrantArch>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Direct3D.D3D12" GeneratePathProperty="true" ExcludeAssets="all" />
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="$(PkgMicrosoft_Direct3D_D3D12)\build\native\bin\$(QuadrantArch)\D3D12Core.dll" Link="D3D12\D3D12Core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
-    <None Include="$(PkgMicrosoft_Direct3D_D3D12)\build\native\bin\$(QuadrantArch)\d3d12SDKLayers.dll" Link="D3D12\d3d12SDKLayers.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    <None Include="$(PkgMicrosoft_Direct3D_D3D12)\build\native\bin\$(QuadrantArch)\D3D12Core.dll;$(PkgMicrosoft_Direct3D_D3D12)\build\native\bin\$(QuadrantArch)\d3d12SDKLayers.dll"
+          Link="D3D12\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
 </Project>

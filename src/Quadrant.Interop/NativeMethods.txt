@@ -1,3 +1,2 @@
 AvSetMmThreadCharacteristics
-AvRevertMmThreadCharacteristics
 AvSetMmThreadPriority

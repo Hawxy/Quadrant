@@ -8,15 +8,13 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
-        var command = args.Length > 0 ? args[0] : "probe";
-        switch (command)
+        if (args.Length > 0 && args[0] != "probe")
         {
-            case "probe":
-                return Probe();
-            default:
-                Console.Error.WriteLine($"Unknown command '{command}'. Commands: probe");
-                return 1;
+            Console.Error.WriteLine($"Unknown command '{args[0]}'. Commands: probe");
+            return 1;
         }
+
+        return Probe();
     }
 
     private static int Probe()
@@ -32,37 +30,42 @@ internal static class Program
         foreach (var adapter in adapters)
         {
             using (adapter)
-            {
-                Console.WriteLine(adapter);
-                D3D12Device.Created created;
-                try
-                {
-                    created = D3D12Device.Create(adapter);
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"  D3D12 device: unavailable ({ex.Message})");
-                    Console.WriteLine();
-                    continue;
-                }
+                anyAv1 |= ProbeAdapter(adapter);
 
-                using var device = created.Device;
-                Console.WriteLine($"  D3D12 runtime: {(created.UsesAgilitySdk ? $"Agility SDK {Constants.D3D12_SDK_VERSION}" : "OS inbox")}");
-                if (device.Object is not ID3D12VideoDevice video)
-                {
-                    Console.WriteLine("  Video device: not supported");
-                    Console.WriteLine();
-                    continue;
-                }
-
-                var caps = Av1EncoderCapabilities.Probe(video);
-                anyAv1 |= caps.MainProfileSupported;
-                Print(caps);
-                Console.WriteLine();
-            }
+            Console.WriteLine();
         }
 
         return anyAv1 ? 0 : 2;
+    }
+
+    private static bool ProbeAdapter(GpuAdapter adapter)
+    {
+        Console.WriteLine(adapter);
+        D3D12Device.Created created;
+        try
+        {
+            created = D3D12Device.Create(adapter, allowInboxFallback: true);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  D3D12 device: unavailable ({ex.Message})");
+            return false;
+        }
+
+        using var device = created.Device;
+        Console.WriteLine(created.UsesAgilitySdk
+            ? $"  D3D12 runtime: Agility SDK {D3D12Device.AgilitySdkVersion}"
+            : $"  D3D12 runtime: OS inbox (Agility SDK {D3D12Device.AgilitySdkVersion} failed: {created.AgilityResult})");
+
+        if (device.Object is not ID3D12VideoDevice video)
+        {
+            Console.WriteLine("  Video device: not supported");
+            return false;
+        }
+
+        var caps = Av1EncoderCapabilities.Probe(video);
+        Print(caps);
+        return caps.MainProfileSupported;
     }
 
     private static void Print(Av1EncoderCapabilities caps)
@@ -81,13 +84,13 @@ internal static class Program
 
         Console.WriteLine($"  AV1 Main levels: {Level(caps.MinLevel)} .. {Level(caps.MaxLevel)}");
         Console.WriteLine($"  Input formats: NV12={caps.Nv12Input} P010={caps.P010Input}");
-        Console.WriteLine($"  Rate control: {Join(caps.SupportedRateControlModes, "D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_")}");
+        Console.WriteLine($"  Rate control: {Names(caps.SupportedRateControlModes)}");
         Console.WriteLine($"  Row intra refresh: {caps.RowIntraRefresh}");
-        Console.WriteLine($"  Subregion layouts: {Join(caps.SupportedSubregionModes, "D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_")}");
+        Console.WriteLine($"  Subregion layouts: {Names(caps.SupportedSubregionModes)}");
         Console.WriteLine($"  Max temporal layers: {caps.MaxTemporalLayers}");
-        Console.WriteLine($"  Supported tools: {Flags(caps.SupportedFeatures, "D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_")}");
-        Console.WriteLine($"  Required tools: {Flags(caps.RequiredFeatures, "D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_")}");
-        Console.WriteLine($"  Post-encode values: {Flags(caps.PostEncodeValues, "D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_")}");
+        Console.WriteLine($"  Supported tools: {Names(caps.SupportedFeatures)}");
+        Console.WriteLine($"  Required tools: {Names(caps.RequiredFeatures)}");
+        Console.WriteLine($"  Post-encode values: {Names(caps.PostEncodeValues)}");
     }
 
     private static string Level(D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS level)
@@ -97,34 +100,17 @@ internal static class Program
         return $"{2 + index / 4}.{index % 4} {tier}";
     }
 
-    private static string Join<T>(IReadOnlyList<T> values, string prefix)
-        where T : struct, Enum
-    {
-        if (values.Count == 0)
-            return "none";
+    private static string Names<T>(IReadOnlyList<T> values)
+        where T : struct, Enum =>
+        values.Count == 0 ? "none" : string.Join(", ", values.Select(Name));
 
-        var names = new string[values.Count];
-        for (var i = 0; i < values.Count; i++)
-            names[i] = values[i].ToString().Replace(prefix, "", StringComparison.Ordinal);
+    /// <summary>Formats a [Flags] value as its member names; Enum.ToString already joins them with ", ".</summary>
+    private static string Names<T>(T flags)
+        where T : struct, Enum =>
+        flags.Equals(default(T)) ? "none" : Name(flags);
 
-        return string.Join(", ", names);
-    }
-
-    private static string Flags<T>(T value, string prefix)
-        where T : struct, Enum
-    {
-        var bits = Convert.ToUInt64(value, System.Globalization.CultureInfo.InvariantCulture);
-        if (bits == 0)
-            return "none";
-
-        var names = new List<string>();
-        foreach (var flag in Enum.GetValues<T>())
-        {
-            var flagBits = Convert.ToUInt64(flag, System.Globalization.CultureInfo.InvariantCulture);
-            if (flagBits != 0 && (bits & flagBits) == flagBits)
-                names.Add(flag.ToString().Replace(prefix, "", StringComparison.Ordinal));
-        }
-
-        return string.Join(", ", names);
-    }
+    /// <summary>Strips the D3D12 prefix shared by every member: the type name, with FLAGS members named FLAG_*.</summary>
+    private static string Name<T>(T value)
+        where T : struct, Enum =>
+        value.ToString().Replace(typeof(T).Name.TrimEnd('S') + "_", "", StringComparison.Ordinal);
 }
