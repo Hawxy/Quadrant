@@ -9,6 +9,7 @@
     <Project Path="tools/Quadrant.EncoderHarness/Quadrant.EncoderHarness.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Quadrant.Codec.Tests/Quadrant.Codec.Tests.csproj" />
     <Project Path="tests/Quadrant.Core.Tests/Quadrant.Core.Tests.csproj" />
   </Folder>
 </Solution>

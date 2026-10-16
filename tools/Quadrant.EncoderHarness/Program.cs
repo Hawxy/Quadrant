@@ -8,13 +8,17 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
-        if (args.Length > 0 && args[0] != "probe")
+        var command = args.Length > 0 ? args[0] : "probe";
+        switch (command)
         {
-            Console.Error.WriteLine($"Unknown command '{args[0]}'. Commands: probe");
-            return 1;
+            case "probe":
+                return Probe();
+            case "encode":
+                return EncodeCommand.Run(args.AsSpan(1));
+            default:
+                Console.Error.WriteLine($"Unknown command '{command}'. Commands: probe, encode");
+                return 1;
         }
-
-        return Probe();
     }
 
     private static int Probe()

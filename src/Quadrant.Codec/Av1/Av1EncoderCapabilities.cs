@@ -11,13 +11,16 @@ public sealed class Av1EncoderCapabilities
 
     public D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS MaxLevel { get; private init; }
 
-    public D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS SupportedFeatures { get; private init; }
+    /// <summary>Codec tool limits; all zero when the query failed.</summary>
+    public D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION_SUPPORT Configuration { get; private init; }
 
-    public D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS RequiredFeatures { get; private init; }
+    public D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS SupportedFeatures => Configuration.SupportedFeatureFlags;
 
-    public D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS PostEncodeValues { get; private init; }
+    public D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS RequiredFeatures => Configuration.RequiredFeatureFlags;
 
-    public uint MaxTemporalLayers { get; private init; }
+    public D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS PostEncodeValues => Configuration.PostEncodeValuesFlags;
+
+    public uint MaxTemporalLayers => Configuration.MaxTemporalLayers;
 
     public bool Nv12Input { get; private init; }
 
@@ -98,10 +101,7 @@ public sealed class Av1EncoderCapabilities
             MainProfileSupported = true,
             MinLevel = minLevel,
             MaxLevel = maxLevel,
-            SupportedFeatures = av1Support.SupportedFeatureFlags,
-            RequiredFeatures = av1Support.RequiredFeatureFlags,
-            PostEncodeValues = av1Support.PostEncodeValuesFlags,
-            MaxTemporalLayers = av1Support.MaxTemporalLayers,
+            Configuration = av1Support,
             Nv12Input = SupportsInput(DXGI_FORMAT.DXGI_FORMAT_NV12),
             P010Input = SupportsInput(DXGI_FORMAT.DXGI_FORMAT_P010),
             SupportedRateControlModes = rateControl,

@@ -9,6 +9,9 @@ public static class D3D12Device
 
     private static readonly Lazy<(IComObject<ID3D12DeviceFactory>? Factory, HRESULT Result)> AgilityFactory = new(CreateAgilityFactory);
 
+    /// <summary>Enables the Agility SDK debug layer for devices created afterwards. Must be set before the first device is created.</summary>
+    public static bool DebugLayer { get; set; }
+
     /// <summary>Agility SDK version this build ships, taken from the Microsoft.Direct3D.D3D12 package version.</summary>
     public static uint AgilitySdkVersion { get; } = uint.Parse(
         typeof(D3D12Device).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(a => a.Key == "D3D12AgilitySdkVersion").Value!,
@@ -48,7 +51,17 @@ public static class D3D12Device
         try
         {
             hr = config.Object.CreateDeviceFactory(AgilitySdkVersion, new PSTR(path), typeof(ID3D12DeviceFactory).GUID, out var factoryPtr);
-            return hr.IsSuccess ? (ComInterop.Wrap<ID3D12DeviceFactory>(factoryPtr), hr) : (null, hr);
+            if (hr.IsError)
+                return (null, hr);
+
+            var factory = ComInterop.Wrap<ID3D12DeviceFactory>(factoryPtr);
+            if (DebugLayer && factory.Object.GetConfigurationInterface(Constants.CLSID_D3D12Debug, typeof(ID3D12Debug).GUID, out var debugPtr).IsSuccess)
+            {
+                using var debug = ComInterop.Wrap<ID3D12Debug>(debugPtr);
+                debug.Object.EnableDebugLayer();
+            }
+
+            return (factory, hr);
         }
         finally
         {

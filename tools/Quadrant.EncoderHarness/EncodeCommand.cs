@@ -1,0 +1,342 @@
+using System.Diagnostics;
+using DirectN;
+using DirectN.Extensions.Com;
+using Quadrant.Codec.Av1;
+using Quadrant.Core.Metrics;
+using Quadrant.Gpu;
+using Quadrant.Interop;
+
+namespace Quadrant.EncoderHarness;
+
+/// <summary>
+/// Encodes synthetic NV12 frames with one or more concurrent D3D12 AV1 encoder sessions and reports latency,
+/// rate control accuracy and allocations.
+/// </summary>
+internal static class EncodeCommand
+{
+    private sealed class Settings
+    {
+        public uint Width = 2560;
+        public uint Height = 1440;
+        public uint Fps = 240;
+        public double Mbps = 30;
+        public int Frames = 1200;
+        public int UniqueFrames = 32;
+        public uint TileColumns = 1;
+        public uint TileRows = 1;
+        public double VbvFrames = 16;
+        public double MaxFrameFrames;
+        public uint IntraRefresh;
+        public int Sessions = 1;
+        public int Drop = -1;
+        public int RecoverAfter = -1;
+        public bool KeepDropped;
+        public int Adapter = -1;
+        public bool Realtime;
+        public bool Stress;
+        public bool Debug;
+        public string? Output;
+        public string? SourceDump;
+    }
+
+    public static int Run(ReadOnlySpan<string> args)
+    {
+        if (!TryParse(args, out var settings))
+            return 1;
+
+        D3D12Device.DebugLayer = settings.Debug;
+        var adapters = GpuAdapter.EnumerateHardware();
+        try
+        {
+            var adapter = settings.Adapter >= 0 && settings.Adapter < adapters.Count ? adapters[settings.Adapter] : adapters[0];
+            using var device = D3D12Device.Create(adapter).Device;
+            Console.WriteLine($"Adapter: {adapter}");
+            try
+            {
+                return Encode(device.Object, settings);
+            }
+            finally
+            {
+                foreach (var message in D3D12DebugMessages.Drain(device.Object))
+                    Console.WriteLine($"[d3d12] {message}");
+            }
+        }
+        finally
+        {
+            foreach (var adapter in adapters)
+                adapter.Dispose();
+        }
+    }
+
+    private static int Encode(ID3D12Device device, Settings s)
+    {
+        var options = new Av1EncoderOptions
+        {
+            Width = s.Width,
+            Height = s.Height,
+            FrameRateNumerator = s.Fps,
+            BitrateBps = (long)(s.Mbps * 1_000_000),
+            VbvFrames = s.VbvFrames,
+            MaxFrameSizeFrames = s.MaxFrameFrames,
+            TileColumns = s.TileColumns,
+            TileRows = s.TileRows,
+            IntraRefreshFrames = s.IntraRefresh,
+        };
+
+        Console.WriteLine($"Preparing {s.Sessions} session(s) with {s.UniqueFrames} {(s.Stress ? "stress" : "desktop")} {s.Width}x{s.Height} frames each...");
+        var sessions = new Session[s.Sessions];
+        try
+        {
+            for (var k = 0; k < sessions.Length; k++)
+                sessions[k] = new Session(device, s, options, k);
+
+            var encoder = sessions[0].Encoder;
+            var level = encoder.Level;
+            Console.WriteLine($"Encoder: AV1 Main level {2 + ((int)level.Level / 4)}.{(int)level.Level % 4} " +
+                              $"{(level.Tier == D3D12_VIDEO_ENCODER_AV1_TIER.D3D12_VIDEO_ENCODER_AV1_TIER_HIGH ? "High" : "Main")}, " +
+                              $"{s.TileColumns}x{s.TileRows} tiles, CBR {s.Mbps} Mbps, VBV {(encoder.VbvSizesApplied ? $"{s.VbvFrames} frame(s)" : "driver default")}, " +
+                              $"max frame {(s.MaxFrameFrames > 0 ? $"{s.MaxFrameFrames} frame(s)" : "off")}, " +
+                              $"intra refresh {(s.IntraRefresh > 0 ? $"{s.IntraRefresh} frames" : "off")}");
+            Console.WriteLine($"Subregion notifications: {Has(encoder.SupportFlags, D3D12_VIDEO_ENCODER_SUPPORT_FLAGS.D3D12_VIDEO_ENCODER_SUPPORT_FLAG_SUBREGION_NOTIFICATION_ARRAY_OF_BUFFERS_AVAILABLE)}, " +
+                              $"texture-array DPB: {Has(encoder.SupportFlags, D3D12_VIDEO_ENCODER_SUPPORT_FLAGS.D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS)}");
+
+            if (sessions.Length == 1)
+            {
+                sessions[0].Run(null);
+            }
+            else
+            {
+                using var barrier = new Barrier(sessions.Length);
+                var threads = new Thread[sessions.Length];
+                for (var k = 0; k < sessions.Length; k++)
+                {
+                    var session = sessions[k];
+                    threads[k] = new Thread(() => session.Run(barrier)) { Name = $"Encode {k}" };
+                    threads[k].Start();
+                }
+
+                foreach (var thread in threads)
+                    thread.Join();
+            }
+
+            Console.WriteLine();
+            foreach (var session in sessions)
+                session.Report(sessions.Length > 1);
+
+            if (sessions.Length > 1)
+            {
+                var worstP99 = sessions.Max(x => x.Gpu.PercentileMicroseconds(99));
+                var totalFps = sessions.Sum(x => s.Frames / x.Elapsed.TotalSeconds);
+                Console.WriteLine($"All sessions: {totalFps:F0} fps combined, worst p99 encode latency {worstP99} us");
+            }
+
+            return 0;
+        }
+        finally
+        {
+            foreach (var session in sessions)
+                session?.Dispose();
+        }
+    }
+
+    private sealed class Session : IDisposable
+    {
+        private readonly Settings _s;
+        private readonly int _index;
+        private readonly IComObject<ID3D12Resource>[] _inputs;
+        private readonly byte[][]? _sources;
+        private readonly long[] _sizes;
+        private readonly string? _output;
+        private long _totalBytes;
+        private long _keyFrameBytes;
+        private int _gen0;
+        private long _allocated;
+
+        public Session(ID3D12Device device, Settings s, Av1EncoderOptions options, int index)
+        {
+            _s = s;
+            _index = index;
+            _sizes = new long[s.Frames];
+            _inputs = new IComObject<ID3D12Resource>[s.UniqueFrames];
+            _sources = s.SourceDump is not null && index == 0 ? new byte[s.UniqueFrames][] : null;
+            _output = s.Output is null || s.Sessions == 1 ? s.Output : Path.ChangeExtension(s.Output, $".s{index}.ivf");
+
+            using (var uploader = new Nv12Uploader(device, s.Width, s.Height))
+            {
+                for (var i = 0; i < _inputs.Length; i++)
+                {
+                    var (luma, chroma) = SyntheticFrames.Generate((int)s.Width, (int)s.Height, i, s.Stress);
+                    _inputs[i] = uploader.CreateTexture(luma, chroma);
+                    if (_sources is not null)
+                        _sources[i] = [.. luma, .. chroma];
+                }
+            }
+
+            Encoder = new D3D12Av1Encoder(device, options);
+        }
+
+        public D3D12Av1Encoder Encoder { get; }
+
+        public LatencyHistogram Gpu { get; } = new();
+
+        public LatencyHistogram Assemble { get; } = new();
+
+        public TimeSpan Elapsed { get; private set; }
+
+        public void Run(Barrier? barrier)
+        {
+            using var ivf = _output is null ? null : new IvfWriter(File.Create(_output), (ushort)_s.Width, (ushort)_s.Height, 1, _s.Fps);
+            var period = Stopwatch.Frequency / (double)_s.Fps;
+
+            // One warm-up frame keeps first-use costs (shader caches, page faults) out of the measurements.
+            Encoder.Encode(_inputs[0].Object, forceKeyFrame: true);
+
+            using var mmcss = MmcssScope.Enter("Games");
+            barrier?.SignalAndWait();
+            var gc = new GcMonitor();
+            var start = Stopwatch.GetTimestamp();
+            var lastGoodBeforeDrop = -1L;
+            for (var i = 0; i < _s.Frames; i++)
+            {
+                if (_s.Realtime)
+                    WaitUntil(start + (long)(i * period));
+
+                // Loss feedback reaches the encoder RecoverAfter frames after the drop (about one round trip).
+                if (_s.Drop >= 0 && _s.RecoverAfter >= 0 && i == _s.Drop + _s.RecoverAfter)
+                    Encoder.RecoverFrom(lastGoodBeforeDrop);
+
+                var frame = Encoder.Encode(_inputs[i % _inputs.Length].Object, forceKeyFrame: i == 0);
+                Gpu.RecordTicks(frame.GpuTicks);
+                Assemble.RecordTicks(frame.AssembleTicks);
+                _sizes[i] = frame.Length;
+                if (i == _s.Drop - 1)
+                    lastGoodBeforeDrop = frame.FrameNumber;
+                _totalBytes += frame.Length;
+                if (frame.IsKeyFrame)
+                    _keyFrameBytes = frame.Length;
+
+                // A dropped frame never reaches the decoder, as if its packets were lost.
+                if (i != _s.Drop || _s.KeepDropped)
+                    ivf?.WriteFrame(Encoder.EncodedData, (ulong)i);
+            }
+
+            Elapsed = Stopwatch.GetElapsedTime(start);
+            _gen0 = gc.Gen0Collections;
+            _allocated = gc.ThreadAllocatedBytes;
+        }
+
+        public void Report(bool labelled)
+        {
+            var prefix = labelled ? $"[session {_index}] " : "";
+            var sizes = (long[])_sizes.Clone();
+            Array.Sort(sizes);
+            var budgetBytes = _s.Mbps * 1_000_000 / 8 / _s.Fps;
+            var actualMbps = _totalBytes * 8.0 / (_s.Frames / (double)_s.Fps) / 1_000_000;
+
+            Console.WriteLine($"{prefix}Frames: {_s.Frames} in {Elapsed.TotalSeconds:F2} s ({_s.Frames / Elapsed.TotalSeconds:F0} fps{(_s.Realtime ? ", paced" : ", unpaced")})");
+            Console.WriteLine($"{prefix}Encode latency (submit to resolved), us: p50 {Gpu.PercentileMicroseconds(50)}  p95 {Gpu.PercentileMicroseconds(95)}  p99 {Gpu.PercentileMicroseconds(99)}  max {Gpu.MaxObservedMicroseconds}");
+            Console.WriteLine($"{prefix}Header assembly, us: p50 {Assemble.PercentileMicroseconds(50)}  p99 {Assemble.PercentileMicroseconds(99)}  max {Assemble.MaxObservedMicroseconds}");
+            Console.WriteLine($"{prefix}Bitrate: {actualMbps:F2} Mbps actual vs {_s.Mbps:F2} target ({(actualMbps / _s.Mbps - 1) * 100:+0.0;-0.0}%)");
+            Console.WriteLine($"{prefix}Frame size, KiB: p50 {sizes[sizes.Length / 2] / 1024.0:F1}  p99 {sizes[(int)(sizes.Length * 0.99)] / 1024.0:F1}  max {sizes[^1] / 1024.0:F1}  budget {budgetBytes / 1024:F1}  key {_keyFrameBytes / 1024.0:F1}");
+            Console.WriteLine($"{prefix}GC during loop: {_gen0} gen0 collections, {_allocated / (double)_s.Frames:F0} bytes allocated per frame");
+            if (_output is not null)
+                Console.WriteLine($"{prefix}Wrote {_output}{(_s.Drop >= 0 ? $" (frame {_s.Drop} dropped)" : "")}");
+
+            if (_sources is not null)
+            {
+                // Raw NV12 in output order (dropped frame omitted), for PSNR comparison against the decoded stream.
+                using var dump = File.Create(_s.SourceDump!);
+                for (var i = 0; i < _s.Frames; i++)
+                {
+                    if (i != _s.Drop || _s.KeepDropped)
+                        dump.Write(_sources[i % _sources.Length]);
+                }
+
+                Console.WriteLine($"{prefix}Wrote {_s.SourceDump} (raw nv12)");
+            }
+        }
+
+        public void Dispose()
+        {
+            Encoder?.Dispose();
+            foreach (var input in _inputs)
+                input?.Dispose();
+        }
+    }
+
+    private static void WaitUntil(long timestamp)
+    {
+        while (true)
+        {
+            var remaining = timestamp - Stopwatch.GetTimestamp();
+            if (remaining <= 0)
+                return;
+
+            if (remaining > Stopwatch.Frequency / 500)
+                Thread.Sleep(1);
+            else
+                Thread.SpinWait(64);
+        }
+    }
+
+    private static bool Has(D3D12_VIDEO_ENCODER_SUPPORT_FLAGS flags, D3D12_VIDEO_ENCODER_SUPPORT_FLAGS flag) => (flags & flag) != 0;
+
+    private static bool TryParse(ReadOnlySpan<string> args, out Settings settings)
+    {
+        const string usage = "Options: --size WxH --fps N --mbps N --frames N --unique N --tiles CxR --vbv N --max-frame N --intra-refresh N " +
+                             "--sessions N --drop N --recover-after N --keep-dropped --adapter N --out file.ivf --dump-source file.nv12 --realtime --stress --debug";
+
+        settings = new Settings();
+        for (var i = 0; i < args.Length; i++)
+        {
+            var name = args[i];
+            switch (name)
+            {
+                case "--realtime": settings.Realtime = true; continue;
+                case "--stress": settings.Stress = true; continue;
+                case "--debug": settings.Debug = true; continue;
+                case "--keep-dropped": settings.KeepDropped = true; continue;
+            }
+
+            if (i + 1 >= args.Length)
+            {
+                Console.Error.WriteLine($"Missing value for {name}. {usage}");
+                return false;
+            }
+
+            var value = args[++i];
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            switch (name)
+            {
+                case "--size":
+                    var parts = value.Split('x');
+                    settings.Width = uint.Parse(parts[0], inv);
+                    settings.Height = uint.Parse(parts[1], inv);
+                    break;
+                case "--tiles":
+                    var tiles = value.Split('x');
+                    settings.TileColumns = uint.Parse(tiles[0], inv);
+                    settings.TileRows = uint.Parse(tiles[1], inv);
+                    break;
+                case "--fps": settings.Fps = uint.Parse(value, inv); break;
+                case "--mbps": settings.Mbps = double.Parse(value, inv); break;
+                case "--frames": settings.Frames = int.Parse(value, inv); break;
+                case "--unique": settings.UniqueFrames = int.Parse(value, inv); break;
+                case "--vbv": settings.VbvFrames = double.Parse(value, inv); break;
+                case "--max-frame": settings.MaxFrameFrames = double.Parse(value, inv); break;
+                case "--intra-refresh": settings.IntraRefresh = uint.Parse(value, inv); break;
+                case "--sessions": settings.Sessions = int.Parse(value, inv); break;
+                case "--drop": settings.Drop = int.Parse(value, inv); break;
+                case "--recover-after": settings.RecoverAfter = int.Parse(value, inv); break;
+                case "--adapter": settings.Adapter = int.Parse(value, inv); break;
+                case "--out": settings.Output = value; break;
+                case "--dump-source": settings.SourceDump = value; break;
+                default:
+                    Console.Error.WriteLine($"Unknown option {name}. {usage}");
+                    return false;
+            }
+        }
+
+        return true;
+    }
+}

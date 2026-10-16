@@ -1,0 +1,906 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace Quadrant.Codec.Av1;
+
+public sealed record Av1EncoderOptions
+{
+    public required uint Width { get; init; }
+
+    public required uint Height { get; init; }
+
+    public uint FrameRateNumerator { get; init; } = 60;
+
+    public uint FrameRateDenominator { get; init; } = 1;
+
+    public required long BitrateBps { get; init; }
+
+    /// <summary>
+    /// VBV buffer size in frames at the target bitrate. NVIDIA starves key frames below about 16 frames (the bottom of
+    /// the picture gets almost no bits), so bound per-frame size with <see cref="MaxFrameSizeFrames"/> instead.
+    /// </summary>
+    public double VbvFrames { get; init; } = 16;
+
+    /// <summary>Hard cap on a single frame, in frame budgets at the target bitrate; 0 leaves it to the VBV.</summary>
+    public double MaxFrameSizeFrames { get; init; }
+
+    /// <summary>Tile columns and rows; each must be a power of two.</summary>
+    public uint TileColumns { get; init; } = 1;
+
+    public uint TileRows { get; init; } = 1;
+
+    /// <summary>
+    /// Length in frames of a continuous row-based intra refresh wave; 0 disables it. With refresh on, a lost
+    /// frame heals within one wave without a key frame.
+    /// </summary>
+    public uint IntraRefreshFrames { get; init; }
+
+    /// <summary>
+    /// Reconstructed frames kept for loss recovery (2..8). Frame n lives in AV1 reference slot n mod this value,
+    /// so <see cref="D3D12Av1Encoder.RecoverFrom"/> can predict from any of the last ReferenceFrames frames.
+    /// </summary>
+    public int ReferenceFrames { get; init; } = 4;
+
+    public double FrameRate => (double)FrameRateNumerator / FrameRateDenominator;
+}
+
+/// <param name="FrameNumber">Sequence number of this frame since the encoder was created.</param>
+/// <param name="ReferenceFrame">Frame this one predicts from, or -1 for a key frame.</param>
+/// <param name="Length">Bytes of the temporal unit in <see cref="D3D12Av1Encoder.EncodedData"/>.</param>
+/// <param name="GpuTicks">Stopwatch ticks from submission until the encode and metadata resolve completed.</param>
+public readonly record struct Av1EncodedFrame(long FrameNumber, long ReferenceFrame, int Length, bool IsKeyFrame, long GpuTicks, long AssembleTicks, ulong AverageQp, int TileCount);
+
+/// <summary>
+/// Low-delay AV1 encoder on the D3D12 video encode API: one in-flight frame, a single forward reference per frame
+/// (no B frames), CBR rate control and reference-based loss recovery. Each call to <see cref="Encode"/> returns a
+/// complete temporal unit with headers written on the CPU.
+/// </summary>
+public sealed unsafe class D3D12Av1Encoder : IDisposable
+{
+    private const uint UnusedReferenceSlot = 0xFF;
+    private const byte OrderHintBits = 8;
+
+    private const D3D12_VIDEO_ENCODER_CODEC Codec = D3D12_VIDEO_ENCODER_CODEC.D3D12_VIDEO_ENCODER_CODEC_AV1;
+    private const DXGI_FORMAT InputFormat = DXGI_FORMAT.DXGI_FORMAT_NV12;
+
+    private readonly ID3D12VideoDevice3 _videoDevice;
+    private readonly Av1EncoderOptions _options;
+    private readonly Av1EncoderCapabilities _caps;
+    private readonly NativeState* _state;
+    private readonly D3D12Queue _queue;
+    private readonly IComObject<ID3D12VideoEncoder> _encoder;
+    private readonly IComObject<ID3D12VideoEncoderHeap> _heap;
+    private readonly IComObject<ID3D12CommandAllocator> _allocator;
+    private readonly IComObject<ID3D12VideoEncodeCommandList2> _commandList;
+    private readonly IComObject<ID3D12Resource> _bitstream;
+    private readonly IComObject<ID3D12Resource> _opaqueMetadata;
+    private readonly IComObject<ID3D12Resource> _resolvedMetadata;
+    private readonly IComObject<ID3D12Resource>[] _dpbResources;
+    private readonly DpbSlot[] _dpb;
+    private readonly D3D12_RESOURCE_BARRIER[] _barriers = new D3D12_RESOURCE_BARRIER[24];
+    private readonly int[] _liveSlots;
+    private int _liveCount;
+    private readonly Av1TileSlice[] _tiles;
+    private readonly byte[] _output;
+    private readonly ulong _bitstreamCapacity;
+    private readonly ulong _resolvedMetadataSize;
+    private readonly D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE _layoutMode;
+    private readonly D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS _interpolationFilter;
+    private readonly Av1SequenceHeader _sequenceHeader;
+    private readonly bool _autoSegmentation;
+
+    private Av1RefOrderHints _refOrderHints;
+    private uint _pictureIndex;
+    private long _frameNumber;
+    private long _recoverFrom = -1;
+    private int _outputLength;
+    private bool _rateControlChanged;
+    private bool _vbvEnabled = true;
+    private uint _intraRefreshIndex;
+
+    public D3D12Av1Encoder(ID3D12Device device, Av1EncoderOptions options)
+    {
+        if (!BitOperations.IsPow2(options.TileColumns) || !BitOperations.IsPow2(options.TileRows))
+            throw new ArgumentException("Tile columns and rows must be powers of two.", nameof(options));
+
+        if (options.ReferenceFrames is < 2 or > Av1Obu.NumRefFrames)
+            throw new ArgumentException("Reference frames must be between 2 and 8.", nameof(options));
+
+        _options = options;
+        _dpb = new DpbSlot[options.ReferenceFrames];
+        _liveSlots = new int[options.ReferenceFrames];
+        _videoDevice = (ID3D12VideoDevice3)device;
+        _caps = Av1EncoderCapabilities.Probe(_videoDevice);
+        if (!_caps.MainProfileSupported || !_caps.Nv12Input)
+            throw new NotSupportedException("This adapter cannot encode AV1 Main profile from NV12.");
+
+        if (options.IntraRefreshFrames > 0 && !_caps.RowIntraRefresh)
+            throw new NotSupportedException("This adapter does not support row-based intra refresh for AV1.");
+
+        const D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS requiredPostEncode =
+            D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_QUANTIZATION |
+            D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_LOOP_FILTER |
+            D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_CDEF_DATA;
+        if ((_caps.PostEncodeValues & requiredPostEncode) != requiredPostEncode)
+            throw new NotSupportedException($"Encoder does not report post-encode values needed for CBR headers ({_caps.PostEncodeValues}).");
+
+        _state = (NativeState*)NativeMemory.AllocZeroed((nuint)sizeof(NativeState));
+        try
+        {
+            _state->Profile = D3D12_VIDEO_ENCODER_AV1_PROFILE.D3D12_VIDEO_ENCODER_AV1_PROFILE_MAIN;
+            _state->Level = Av1Level.Select(options.Width, options.Height, options.FrameRate, options.BitrateBps, _caps.MaxLevel);
+            _state->CodecConfig = new D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION
+            {
+                FeatureFlags = SelectFeatures(_caps),
+                OrderHintBitsMinus1 = OrderHintBits - 1,
+            };
+            _state->Gop = new D3D12_VIDEO_ENCODER_AV1_SEQUENCE_STRUCTURE { IntraDistance = 0, InterFramePeriod = 1 };
+            _state->Resolution = new D3D12_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC { Width = options.Width, Height = options.Height };
+            SetRateControl(options.BitrateBps);
+
+            _layoutMode = options.TileColumns * options.TileRows == 1
+                ? D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE.D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_FULL_FRAME
+                : D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE.D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_UNIFORM_GRID_PARTITION;
+            ConfigureTiles(options);
+
+            _autoSegmentation = (_state->CodecConfig.FeatureFlags & D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_AUTO_SEGMENTATION) != 0;
+            _interpolationFilter = SelectInterpolationFilter(_caps.Configuration.SupportedInterpolationFilters);
+            _sequenceHeader = BuildSequenceHeader(options, _state->Level, _state->CodecConfig.FeatureFlags);
+
+            var supportFlags = CheckSupport();
+            var requirements = QueryResourceRequirements();
+
+            var encoderDesc = new D3D12_VIDEO_ENCODER_DESC
+            {
+                EncodeCodec = Codec,
+                EncodeProfile = ProfileDesc(),
+                InputFormat = InputFormat,
+                CodecConfiguration = CodecConfigDesc(),
+                MaxMotionEstimationPrecision = D3D12_VIDEO_ENCODER_MOTION_ESTIMATION_PRECISION_MODE.D3D12_VIDEO_ENCODER_MOTION_ESTIMATION_PRECISION_MODE_MAXIMUM,
+            };
+            _videoDevice.CreateVideoEncoder(encoderDesc, typeof(ID3D12VideoEncoder).GUID, out var encoderPtr).ThrowOnError();
+            _encoder = ComInterop.Wrap<ID3D12VideoEncoder>(encoderPtr);
+
+            var heapDesc = new D3D12_VIDEO_ENCODER_HEAP_DESC
+            {
+                EncodeCodec = Codec,
+                EncodeProfile = ProfileDesc(),
+                EncodeLevel = LevelDesc(),
+                ResolutionsListCount = 1,
+                pResolutionList = (nint)(&_state->Resolution),
+            };
+            _videoDevice.CreateVideoEncoderHeap(heapDesc, typeof(ID3D12VideoEncoderHeap).GUID, out var heapPtr).ThrowOnError();
+            _heap = ComInterop.Wrap<ID3D12VideoEncoderHeap>(heapPtr);
+
+            _queue = new D3D12Queue(device, D3D12_COMMAND_LIST_TYPE.D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE);
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE.D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE, typeof(ID3D12CommandAllocator).GUID, out var allocatorPtr).ThrowOnError();
+            _allocator = ComInterop.Wrap<ID3D12CommandAllocator>(allocatorPtr);
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE.D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE, _allocator.Object, null, typeof(ID3D12VideoEncodeCommandList2).GUID, out var listPtr).ThrowOnError();
+            _commandList = ComInterop.Wrap<ID3D12VideoEncodeCommandList2>(listPtr);
+            _commandList.Object.Close().ThrowOnError();
+
+            _dpbResources = CreateDpb(device, options, supportFlags);
+
+            var alignment = Math.Max(requirements.CompressedBitstreamBufferAccessAlignment, 1u);
+            _bitstreamCapacity = AlignUp(((ulong)options.Width * options.Height * 3 / 2) + (64 * 1024), alignment);
+            _bitstream = D3D12Resources.CreateBuffer(device, _bitstreamCapacity, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COPY_DEST);
+            _opaqueMetadata = D3D12Resources.CreateBuffer(device, requirements.MaxEncoderOutputMetadataBufferSize, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
+
+            var maxTiles = (int)(options.TileColumns * options.TileRows);
+            _resolvedMetadataSize = (ulong)(sizeof(D3D12_VIDEO_ENCODER_OUTPUT_METADATA) + (maxTiles * sizeof(D3D12_VIDEO_ENCODER_FRAME_SUBREGION_METADATA)) +
+                sizeof(D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES) + sizeof(D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES));
+            _resolvedMetadata = D3D12Resources.CreateBuffer(device, _resolvedMetadataSize, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COPY_DEST);
+
+            _tiles = new Av1TileSlice[maxTiles];
+            _output = new byte[_bitstreamCapacity + 4096];
+            SupportFlags = supportFlags;
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public D3D12_VIDEO_ENCODER_SUPPORT_FLAGS SupportFlags { get; }
+
+    public D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS Level => _state->Level;
+
+    public bool VbvSizesApplied => _vbvEnabled;
+
+    public Av1SequenceHeader SequenceHeader => _sequenceHeader;
+
+    /// <summary>The temporal unit produced by the last <see cref="Encode"/> call.</summary>
+    public ReadOnlySpan<byte> EncodedData => _output.AsSpan(0, _outputLength);
+
+    /// <summary>Changes the CBR target from the next frame, without resetting the encoder.</summary>
+    public void SetBitrate(long bitrateBps)
+    {
+        SetRateControl(bitrateBps);
+        _rateControlChanged = true;
+    }
+
+    /// <summary>
+    /// Makes the next frame predict from <paramref name="lastGoodFrame"/>, the newest frame the receiver decoded
+    /// correctly. Returns false when that frame has left the reference buffer; the next frame is then a key frame.
+    /// </summary>
+    public bool RecoverFrom(long lastGoodFrame)
+    {
+        _recoverFrom = lastGoodFrame;
+        return IsReferenceAvailable(lastGoodFrame);
+    }
+
+    /// <summary>Encodes an NV12 texture in the COMMON state and waits for the result.</summary>
+    public Av1EncodedFrame Encode(ID3D12Resource input, bool forceKeyFrame = false)
+    {
+        var frameNumber = _frameNumber;
+        var referenceFrame = _recoverFrom >= 0 ? _recoverFrom : frameNumber - 1;
+        _recoverFrom = -1;
+
+        var keyFrame = forceKeyFrame || !IsReferenceAvailable(referenceFrame);
+        if (keyFrame)
+        {
+            _pictureIndex = 0;
+            _intraRefreshIndex = 0;
+            referenceFrame = -1;
+        }
+
+        var referenceSlot = keyFrame ? -1 : SlotOf(referenceFrame);
+        var reconSlot = SlotOf(frameNumber);
+        CollectLiveSlots(keyFrame, reconSlot);
+        var orderHint = _pictureIndex & ((1u << OrderHintBits) - 1);
+        FillPictureControl(keyFrame, orderHint, referenceSlot, reconSlot);
+
+        var inputPtr = ComObject.ToComInstanceOfTypeNoAddRef<ID3D12Resource>(input);
+        RecordCommands(inputPtr, reconSlot);
+
+        var submitted = Stopwatch.GetTimestamp();
+        _queue.Wait(_queue.Execute(_commandList.Object));
+        var completed = Stopwatch.GetTimestamp();
+
+        var frame = AssembleTemporalUnit(keyFrame, orderHint, out var averageQp, out var tileCount);
+        var assembled = Stopwatch.GetTimestamp();
+
+        // Key frames refresh every reference slot; inter frames refresh only their own slot.
+        if (keyFrame)
+        {
+            for (var i = 0; i < Av1Obu.NumRefFrames; i++)
+                _refOrderHints[i] = (byte)orderHint;
+        }
+        else
+        {
+            _refOrderHints[reconSlot] = (byte)orderHint;
+        }
+
+        ref var recon = ref _dpb[reconSlot];
+        recon.FrameNumber = frameNumber;
+        recon.OrderHint = orderHint;
+        recon.PictureIndex = _pictureIndex;
+        recon.FrameType = keyFrame ? D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE.D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE_KEY_FRAME : D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE.D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE_INTER_FRAME;
+        _frameNumber++;
+        _pictureIndex++;
+        _rateControlChanged = false;
+
+        _outputLength = frame;
+        return new Av1EncodedFrame(frameNumber, referenceFrame, frame, keyFrame, completed - submitted, assembled - completed, averageQp, tileCount);
+    }
+
+    private int SlotOf(long frameNumber) => (int)(frameNumber % _dpb.Length);
+
+    /// <summary>
+    /// Every reconstructed frame the decoder still holds, apart from the slot this frame overwrites. The driver keeps
+    /// per-slot context (CDFs) only for slots it is told about, so all of them are described on every frame.
+    /// A key frame refreshes every slot, which invalidates older frames.
+    /// </summary>
+    private void CollectLiveSlots(bool keyFrame, int reconSlot)
+    {
+        _liveCount = 0;
+        for (var slot = 0; slot < _dpb.Length; slot++)
+        {
+            if (keyFrame)
+                _dpb[slot].FrameNumber = -1;
+            else if (slot != reconSlot && _dpb[slot].FrameNumber >= 0)
+                _liveSlots[_liveCount++] = slot;
+        }
+    }
+
+    // The next frame overwrites slot (_frameNumber mod N), so a usable reference must be at most N - 1 frames old.
+    private bool IsReferenceAvailable(long frameNumber) =>
+        frameNumber >= 0 && frameNumber < _frameNumber && _frameNumber - frameNumber < _dpb.Length &&
+        _dpb[SlotOf(frameNumber)].FrameNumber == frameNumber;
+
+    private void FillPictureControl(bool keyFrame, uint orderHint, int referenceSlot, int reconSlot)
+    {
+        ref var pic = ref _state->Picture;
+        pic = default;
+        pic.FrameType = keyFrame ? D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE.D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE_KEY_FRAME : D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE.D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE_INTER_FRAME;
+        if (_autoSegmentation)
+            pic.Flags = D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_FLAG_ENABLE_FRAME_SEGMENTATION_AUTO;
+
+        pic.CompoundPredictionType = D3D12_VIDEO_ENCODER_AV1_COMP_PREDICTION_TYPE.D3D12_VIDEO_ENCODER_AV1_COMP_PREDICTION_TYPE_SINGLE_REFERENCE;
+        pic.InterpolationFilter = _interpolationFilter;
+        pic.TxMode = SelectTxMode(_caps.Configuration.SupportedTxModes[(int)pic.FrameType]);
+        pic.SuperResDenominator = 8;
+        pic.OrderHint = orderHint;
+        pic.PictureIndex = _pictureIndex;
+        pic.PrimaryRefFrame = keyFrame ? Av1Obu.PrimaryRefNone : 0u;
+        pic.RefreshFrameFlags = keyFrame ? Av1Obu.AllFrames : 1u << reconSlot;
+
+        for (var i = 0; i < Av1Obu.NumRefFrames; i++)
+            pic.ReferenceFramesReconPictureDescriptors[i].ReconstructedPictureResourceIndex = UnusedReferenceSlot;
+
+        if (!keyFrame)
+        {
+            // Live slots map to ReferenceFrames in order; every reference (LAST..ALTREF) points at the chosen slot.
+            for (var i = 0; i < _liveCount; i++)
+            {
+                var slot = _liveSlots[i];
+                ref var frame = ref _dpb[slot];
+                ref var descriptor = ref pic.ReferenceFramesReconPictureDescriptors[slot];
+                descriptor.ReconstructedPictureResourceIndex = (uint)i;
+                descriptor.FrameType = frame.FrameType;
+                descriptor.OrderHint = frame.OrderHint;
+                descriptor.PictureIndex = frame.PictureIndex;
+            }
+
+            for (var i = 0; i < Av1Obu.RefsPerFrame; i++)
+                pic.ReferenceIndices[i] = (uint)referenceSlot;
+        }
+    }
+
+    private void RecordCommands(nint input, int reconSlot)
+    {
+        _allocator.Object.Reset().ThrowOnError();
+        var list = _commandList.Object;
+        list.Reset(_allocator.Object).ThrowOnError();
+
+        var opaque = _opaqueMetadata.ToComInstanceNoAddRef();
+        ref var recon = ref _dpb[reconSlot];
+
+        var count = 0;
+        _barriers[count++] = D3D12Resources.Transition(input, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ);
+        _barriers[count++] = D3D12Resources.Transition(opaque, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE);
+        count = AddSlotBarriers(count, recon, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE);
+        for (var i = 0; i < _liveCount; i++)
+            count = AddSlotBarriers(count, _dpb[_liveSlots[i]], D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ);
+        list.ResourceBarrier((uint)count, _barriers);
+
+        var references = default(D3D12_VIDEO_ENCODE_REFERENCE_FRAMES);
+        if (_liveCount > 0)
+        {
+            for (var i = 0; i < _liveCount; i++)
+            {
+                ref var frame = ref _dpb[_liveSlots[i]];
+                _state->ReferenceTextures[i] = frame.Resource;
+                _state->ReferenceSubresources[i] = frame.Subresource;
+            }
+
+            references.NumTexture2Ds = (uint)_liveCount;
+            references.ppTexture2Ds = (nint)_state->ReferenceTextures;
+            references.pSubresources = recon.IsArraySlice ? (nint)_state->ReferenceSubresources : 0;
+        }
+
+        var sequenceFlags = _rateControlChanged
+            ? D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_RATE_CONTROL_CHANGE
+            : D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE;
+
+        // Inter frames cycle through continuous refresh waves; each wave starts with a refresh request.
+        var intraRefresh = default(D3D12_VIDEO_ENCODER_INTRA_REFRESH);
+        var intraRefreshIndex = 0u;
+        if (_options.IntraRefreshFrames > 0 && _liveCount > 0)
+        {
+            intraRefresh = new D3D12_VIDEO_ENCODER_INTRA_REFRESH
+            {
+                Mode = D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE.D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE_ROW_BASED,
+                IntraRefreshDuration = _options.IntraRefreshFrames,
+            };
+            intraRefreshIndex = _intraRefreshIndex;
+            if (intraRefreshIndex == 0)
+                sequenceFlags |= D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_REQUEST_INTRA_REFRESH;
+
+            _intraRefreshIndex = (_intraRefreshIndex + 1) % _options.IntraRefreshFrames;
+        }
+
+        var inputArgs = new D3D12_VIDEO_ENCODER_ENCODEFRAME_INPUT_ARGUMENTS
+        {
+            SequenceControlDesc = new D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC
+            {
+                Flags = sequenceFlags,
+                IntraRefreshConfig = intraRefresh,
+                RateControl = RateControlDesc(),
+                PictureTargetResolution = _state->Resolution,
+                SelectedLayoutMode = _layoutMode,
+                FrameSubregionsLayoutData = TilesDesc(),
+                CodecGopSequence = GopDesc(),
+            },
+            PictureControlDesc = new D3D12_VIDEO_ENCODER_PICTURE_CONTROL_DESC
+            {
+                IntraRefreshFrameIndex = intraRefreshIndex,
+                Flags = D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_USED_AS_REFERENCE_PICTURE,
+                PictureControlCodecData = PictureDesc(),
+                ReferenceFrames = references,
+            },
+            pInputFrame = input,
+        };
+
+        var outputArgs = new D3D12_VIDEO_ENCODER_ENCODEFRAME_OUTPUT_ARGUMENTS
+        {
+            Bitstream = new D3D12_VIDEO_ENCODER_COMPRESSED_BITSTREAM { pBuffer = _bitstream.ToComInstanceNoAddRef() },
+            ReconstructedPicture = new D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE
+            {
+                pReconstructedPicture = recon.Resource,
+                ReconstructedPictureSubresource = recon.IsArraySlice ? recon.Subresource : 0,
+            },
+            EncoderOutputMetadata = new D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER { pBuffer = opaque },
+        };
+        list.EncodeFrame(_encoder.Object, _heap.Object, inputArgs, outputArgs);
+
+        count = 0;
+        _barriers[count++] = D3D12Resources.Transition(opaque, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ);
+        _barriers[count++] = D3D12Resources.Transition(input, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
+        list.ResourceBarrier((uint)count, _barriers);
+
+        var resolveInput = new D3D12_VIDEO_ENCODER_RESOLVE_METADATA_INPUT_ARGUMENTS
+        {
+            EncoderCodec = Codec,
+            EncoderProfile = ProfileDesc(),
+            EncoderInputFormat = InputFormat,
+            EncodedPictureEffectiveResolution = _state->Resolution,
+            HWLayoutMetadata = new D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER { pBuffer = opaque },
+        };
+        var resolveOutput = new D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS
+        {
+            ResolvedLayoutMetadata = new D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER { pBuffer = _resolvedMetadata.ToComInstanceNoAddRef() },
+        };
+        list.ResolveEncoderOutputMetadata(resolveInput, resolveOutput);
+
+        count = 0;
+        _barriers[count++] = D3D12Resources.Transition(opaque, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
+        count = AddSlotBarriers(count, recon, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
+        for (var i = 0; i < _liveCount; i++)
+            count = AddSlotBarriers(count, _dpb[_liveSlots[i]], D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
+        list.ResourceBarrier((uint)count, _barriers);
+
+        list.Close().ThrowOnError();
+    }
+
+    private int AddSlotBarriers(int count, in DpbSlot slot, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        if (!slot.IsArraySlice)
+        {
+            _barriers[count++] = D3D12Resources.Transition(slot.Resource, before, after);
+            return count;
+        }
+
+        // Texture array slices: transition the luma and chroma plane subresources of this slice only.
+        _barriers[count++] = D3D12Resources.Transition(slot.Resource, before, after, slot.Subresource);
+        _barriers[count++] = D3D12Resources.Transition(slot.Resource, before, after, slot.Subresource + (uint)_dpb.Length);
+        return count;
+    }
+
+    private int AssembleTemporalUnit(bool keyFrame, uint orderHint, out ulong averageQp, out int tileCount)
+    {
+        var resolved = (byte*)D3D12Resources.Map(_resolvedMetadata.Object, _resolvedMetadataSize);
+        try
+        {
+            var metadata = (D3D12_VIDEO_ENCODER_OUTPUT_METADATA*)resolved;
+            if (metadata->EncodeErrorFlags != 0)
+                throw new InvalidOperationException($"AV1 encode failed: {(D3D12_VIDEO_ENCODER_ENCODE_ERROR_FLAGS)metadata->EncodeErrorFlags}");
+
+            tileCount = (int)metadata->WrittenSubregionsCount;
+            if (tileCount < 1 || tileCount > _tiles.Length)
+                throw new InvalidOperationException($"Encoder wrote {tileCount} tiles, expected 1..{_tiles.Length}.");
+
+            var subregions = (D3D12_VIDEO_ENCODER_FRAME_SUBREGION_METADATA*)(metadata + 1);
+            var tiles = (D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES*)(subregions + tileCount);
+            var postEncode = (D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES*)(tiles + 1);
+            averageQp = metadata->EncodeStats.AverageQP;
+
+            long offset = 0;
+            for (var i = 0; i < tileCount; i++)
+            {
+                _tiles[i] = new Av1TileSlice((int)(offset + (long)subregions[i].bStartOffset), (int)(subregions[i].bSize - subregions[i].bStartOffset));
+                offset += (long)subregions[i].bSize;
+            }
+
+            var tileSlices = _tiles.AsSpan(0, tileCount);
+            var header = BuildFrameHeader(keyFrame, orderHint, *tiles, *postEncode, Av1Obu.TileSizeBytesFor(tileSlices));
+
+            var output = _output.AsSpan();
+            var length = Av1Obu.WriteTemporalDelimiter(output);
+            if (keyFrame)
+                length += Av1Obu.WriteSequenceHeader(output[length..], _sequenceHeader);
+
+            length += Av1Obu.WriteFrameHeader(output[length..], _sequenceHeader, header);
+
+            var bitstreamBytes = metadata->EncodedBitstreamWrittenBytesCount;
+            var bitstream = (byte*)D3D12Resources.Map(_bitstream.Object, bitstreamBytes);
+            try
+            {
+                length += Av1Obu.WriteTileGroup(output[length..], new ReadOnlySpan<byte>(bitstream, (int)bitstreamBytes), tileSlices, header.TileSizeBytes);
+            }
+            finally
+            {
+                D3D12Resources.Unmap(_bitstream.Object, 0);
+            }
+
+            return length;
+        }
+        finally
+        {
+            D3D12Resources.Unmap(_resolvedMetadata.Object, 0);
+        }
+    }
+
+    private Av1FrameHeader BuildFrameHeader(
+        bool keyFrame,
+        uint orderHint,
+        in D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES tiles,
+        in D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES postEncode,
+        byte tileSizeBytes)
+    {
+        ref var pic = ref _state->Picture;
+        var reported = _caps.PostEncodeValues;
+
+        var header = new Av1FrameHeader
+        {
+            FrameType = pic.FrameType,
+            OrderHint = orderHint,
+            PrimaryRefFrame = Has(reported, D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_PRIMARY_REF_FRAME)
+                ? (byte)postEncode.PrimaryRefFrame
+                : (byte)pic.PrimaryRefFrame,
+            RefreshFrameFlags = (byte)pic.RefreshFrameFlags,
+            RefOrderHint = _refOrderHints,
+            FrameWidth = _options.Width,
+            FrameHeight = _options.Height,
+            InterpolationFilter = pic.InterpolationFilter,
+            UniformTileSpacing = _layoutMode != D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE.D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_CONFIGURABLE_GRID_PARTITION,
+            Tiles = tiles.RowCount == 0 ? _state->Tiles : tiles,
+            TileSizeBytes = tileSizeBytes,
+            Quantization = postEncode.Quantization,
+            SegmentationEnabled = _autoSegmentation && postEncode.SegmentationConfig.NumSegments != 0,
+            Segmentation = postEncode.SegmentationConfig,
+            QuantizationDelta = Has(reported, D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_QUANTIZATION_DELTA)
+                ? postEncode.QuantizationDelta
+                : pic.QuantizationDelta,
+            LoopFilter = postEncode.LoopFilter,
+            LoopFilterDelta = Has(reported, D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_LOOP_FILTER_DELTA)
+                ? postEncode.LoopFilterDelta
+                : pic.LoopFilterDelta,
+            Cdef = postEncode.CDEF,
+            TxMode = pic.TxMode,
+            ReferenceSelect = Has(reported, D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_COMPOUND_PREDICTION_MODE)
+                ? postEncode.CompoundPredictionType != (ulong)D3D12_VIDEO_ENCODER_AV1_COMP_PREDICTION_TYPE.D3D12_VIDEO_ENCODER_AV1_COMP_PREDICTION_TYPE_SINGLE_REFERENCE
+                : pic.CompoundPredictionType != D3D12_VIDEO_ENCODER_AV1_COMP_PREDICTION_TYPE.D3D12_VIDEO_ENCODER_AV1_COMP_PREDICTION_TYPE_SINGLE_REFERENCE,
+        };
+
+        var reportsIndices = Has(reported, D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_REFERENCE_INDICES);
+        for (var i = 0; i < Av1Obu.RefsPerFrame; i++)
+            header.RefFrameIdx[i] = (byte)(reportsIndices && !keyFrame ? postEncode.ReferenceIndices[i] : pic.ReferenceIndices[i]);
+
+        return header;
+    }
+
+    private static bool Has(D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS flags, D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS flag) => (flags & flag) != 0;
+
+    private D3D12_VIDEO_ENCODER_SUPPORT_FLAGS CheckSupport()
+    {
+        D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOLUTION_SUPPORT_LIMITS limits = default;
+        var support = new D3D12_FEATURE_DATA_VIDEO_ENCODER_SUPPORT2
+        {
+            Codec = Codec,
+            InputFormat = InputFormat,
+            CodecConfiguration = CodecConfigDesc(),
+            CodecGopSequence = GopDesc(),
+            RateControl = RateControlDesc(),
+            IntraRefresh = _options.IntraRefreshFrames > 0
+                ? D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE.D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE_ROW_BASED
+                : D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE.D3D12_VIDEO_ENCODER_INTRA_REFRESH_MODE_NONE,
+            SubregionFrameEncoding = _layoutMode,
+            ResolutionsListCount = 1,
+            pResolutionList = (nint)(&_state->Resolution),
+            MaxReferenceFramesInDPB = (uint)_dpb.Length,
+            SuggestedProfile = ProfileDesc(),
+            SuggestedLevel = SuggestedLevelDesc(),
+            pResolutionDependentSupport = (nint)(&limits),
+            SubregionFrameEncodingData = TilesDesc(),
+        };
+
+        // SuggestedProfile is an output; point it at scratch so the configured profile is not overwritten.
+        var suggestedProfile = _state->Profile;
+        support.SuggestedProfile.Anonymous.pAV1Profile = (nint)(&suggestedProfile);
+
+        _videoDevice.CheckFeatureSupport(D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_SUPPORT2, (nint)(&support), (uint)sizeof(D3D12_FEATURE_DATA_VIDEO_ENCODER_SUPPORT2)).ThrowOnError();
+        if ((support.SupportFlags & D3D12_VIDEO_ENCODER_SUPPORT_FLAGS.D3D12_VIDEO_ENCODER_SUPPORT_FLAG_GENERAL_SUPPORT_OK) == 0)
+        {
+            // Drivers without VBV size control reject the rate control config; fall back to driver-chosen VBV sizes.
+            if (_vbvEnabled && (support.ValidationFlags & D3D12_VIDEO_ENCODER_VALIDATION_FLAGS.D3D12_VIDEO_ENCODER_VALIDATION_FLAG_RATE_CONTROL_CONFIGURATION_NOT_SUPPORTED) != 0)
+            {
+                _vbvEnabled = false;
+                return CheckSupport();
+            }
+
+            if (_options.MaxFrameSizeFrames > 0 && (support.SupportFlags & D3D12_VIDEO_ENCODER_SUPPORT_FLAGS.D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RATE_CONTROL_MAX_FRAME_SIZE_AVAILABLE) == 0)
+                throw new NotSupportedException("This encoder does not support a maximum frame size cap; bound frame sizes with the VBV instead.");
+
+            throw new NotSupportedException($"AV1 encoder configuration rejected: {support.ValidationFlags}");
+        }
+
+        // Some drivers accept the row-based mode query yet report a maximum duration of 0, which rejects every wave.
+        if (_options.IntraRefreshFrames > limits.MaxIntraRefreshFrameDuration)
+            throw new NotSupportedException($"Intra refresh of {_options.IntraRefreshFrames} frames exceeds the encoder limit of {limits.MaxIntraRefreshFrameDuration} for this configuration.");
+
+        _state->ResolutionLimits = limits;
+        return support.SupportFlags;
+    }
+
+    private D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOURCE_REQUIREMENTS QueryResourceRequirements()
+    {
+        var requirements = new D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOURCE_REQUIREMENTS
+        {
+            Codec = Codec,
+            Profile = ProfileDesc(),
+            InputFormat = InputFormat,
+            PictureTargetResolution = _state->Resolution,
+        };
+        _videoDevice.CheckFeatureSupport(D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_RESOURCE_REQUIREMENTS, (nint)(&requirements), (uint)sizeof(D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOURCE_REQUIREMENTS)).ThrowOnError();
+        if (!requirements.IsSupported)
+            throw new NotSupportedException("AV1 encoder resource requirements query rejected the configuration.");
+
+        return requirements;
+    }
+
+    private void ConfigureTiles(Av1EncoderOptions options)
+    {
+        ref var tiles = ref _state->Tiles;
+        tiles.ColCount = options.TileColumns;
+        tiles.RowCount = options.TileRows;
+
+        var sbCols = (options.Width + 63) / 64;
+        var sbRows = (options.Height + 63) / 64;
+        if (_layoutMode == D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE.D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_FULL_FRAME)
+        {
+            tiles.ColWidths[0] = sbCols;
+            tiles.RowHeights[0] = sbRows;
+            return;
+        }
+
+        D3D12_VIDEO_ENCODER_AV1_FRAME_SUBREGION_LAYOUT_CONFIG_SUPPORT tileSupport = default;
+        tileSupport.TilesConfiguration = tiles;
+        var query = new D3D12_FEATURE_DATA_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_CONFIG
+        {
+            Codec = Codec,
+            Profile = ProfileDesc(),
+            Level = LevelDesc(),
+            SubregionMode = _layoutMode,
+            FrameResolution = _state->Resolution,
+        };
+        query.CodecSupport.DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_FRAME_SUBREGION_LAYOUT_CONFIG_SUPPORT);
+        query.CodecSupport.Anonymous.pAV1Support = (nint)(&tileSupport);
+
+        _videoDevice.CheckFeatureSupport(D3D12_FEATURE_VIDEO.D3D12_FEATURE_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_CONFIG, (nint)(&query), (uint)sizeof(D3D12_FEATURE_DATA_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_CONFIG)).ThrowOnError();
+        if (!query.IsSupported)
+            throw new NotSupportedException($"{options.TileColumns}x{options.TileRows} AV1 tiles are not supported ({tileSupport.ValidationFlags}).");
+
+        tiles = tileSupport.TilesConfiguration;
+    }
+
+    private IComObject<ID3D12Resource>[] CreateDpb(ID3D12Device device, Av1EncoderOptions options, D3D12_VIDEO_ENCODER_SUPPORT_FLAGS supportFlags)
+    {
+        const D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAGS.D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY | D3D12_RESOURCE_FLAGS.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        if ((supportFlags & D3D12_VIDEO_ENCODER_SUPPORT_FLAGS.D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS) != 0)
+        {
+            var array = D3D12Resources.CreateTexture2D(device, options.Width, options.Height, InputFormat, (ushort)_dpb.Length, flags);
+            var pointer = array.ToComInstanceNoAddRef();
+            for (var i = 0; i < _dpb.Length; i++)
+                _dpb[i] = new DpbSlot { Resource = pointer, Subresource = (uint)i, IsArraySlice = true, FrameNumber = -1 };
+
+            return [array];
+        }
+
+        var textures = new IComObject<ID3D12Resource>[_dpb.Length];
+        for (var i = 0; i < _dpb.Length; i++)
+        {
+            textures[i] = D3D12Resources.CreateTexture2D(device, options.Width, options.Height, InputFormat, 1, flags);
+            _dpb[i] = new DpbSlot { Resource = textures[i].ToComInstanceNoAddRef(), FrameNumber = -1 };
+        }
+
+        return textures;
+    }
+
+    private void SetRateControl(long bitrateBps)
+    {
+        var frameBits = bitrateBps / _options.FrameRate;
+        _state->Cbr = new D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR
+        {
+            TargetBitRate = (ulong)bitrateBps,
+            MaxFrameBitSize = (ulong)(frameBits * _options.MaxFrameSizeFrames),
+            VBVCapacity = (ulong)(frameBits * _options.VbvFrames),
+            InitialVBVFullness = (ulong)(frameBits * _options.VbvFrames),
+        };
+    }
+
+    private D3D12_VIDEO_ENCODER_PROFILE_DESC ProfileDesc()
+    {
+        var desc = new D3D12_VIDEO_ENCODER_PROFILE_DESC { DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_PROFILE) };
+        desc.Anonymous.pAV1Profile = (nint)(&_state->Profile);
+        return desc;
+    }
+
+    private D3D12_VIDEO_ENCODER_LEVEL_SETTING LevelDesc()
+    {
+        var desc = new D3D12_VIDEO_ENCODER_LEVEL_SETTING { DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS) };
+        desc.Anonymous.pAV1LevelSetting = (nint)(&_state->Level);
+        return desc;
+    }
+
+    private D3D12_VIDEO_ENCODER_LEVEL_SETTING SuggestedLevelDesc()
+    {
+        var desc = new D3D12_VIDEO_ENCODER_LEVEL_SETTING { DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS) };
+        desc.Anonymous.pAV1LevelSetting = (nint)(&_state->SuggestedLevel);
+        return desc;
+    }
+
+    private D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION CodecConfigDesc()
+    {
+        var desc = new D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION { DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION) };
+        desc.Anonymous.pAV1Config = (nint)(&_state->CodecConfig);
+        return desc;
+    }
+
+    private D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE GopDesc()
+    {
+        var desc = new D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE { DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_SEQUENCE_STRUCTURE) };
+        desc.Anonymous.pAV1SequenceStructure = (nint)(&_state->Gop);
+        return desc;
+    }
+
+    private D3D12_VIDEO_ENCODER_RATE_CONTROL RateControlDesc()
+    {
+        var flags = _vbvEnabled ? D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_VBV_SIZES : D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_NONE;
+        if (_options.MaxFrameSizeFrames > 0)
+            flags |= D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_MAX_FRAME_SIZE;
+
+        var desc = new D3D12_VIDEO_ENCODER_RATE_CONTROL
+        {
+            Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR,
+            Flags = flags,
+            TargetFrameRate = new DXGI_RATIONAL { Numerator = _options.FrameRateNumerator, Denominator = _options.FrameRateDenominator },
+        };
+        desc.ConfigParams.DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR);
+        desc.ConfigParams.Anonymous.pConfiguration_CBR = (nint)(&_state->Cbr);
+        return desc;
+    }
+
+    private D3D12_VIDEO_ENCODER_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA TilesDesc()
+    {
+        var desc = new D3D12_VIDEO_ENCODER_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA { DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES) };
+        desc.Anonymous.pTilesPartition_AV1 = (nint)(&_state->Tiles);
+        return desc;
+    }
+
+    private D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA PictureDesc()
+    {
+        var desc = new D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA { DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA) };
+        desc.Anonymous.pAV1PicData = (nint)(&_state->Picture);
+        return desc;
+    }
+
+    private static D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS SelectFeatures(Av1EncoderCapabilities caps)
+    {
+        const D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS wanted =
+            D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_ORDER_HINT_TOOLS |
+            D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_CDEF_FILTERING;
+
+        var flags = caps.RequiredFeatures | (caps.SupportedFeatures & wanted);
+        if ((flags & caps.SupportedFeatures) != flags)
+            throw new NotSupportedException($"Required AV1 tools are not all supported: {flags & ~caps.SupportedFeatures}");
+
+        return flags;
+    }
+
+    private static Av1SequenceHeader BuildSequenceHeader(Av1EncoderOptions options, D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS level, D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS features)
+    {
+        bool Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS flag) => (features & flag) != 0;
+
+        return new Av1SequenceHeader
+        {
+            MaxFrameWidth = options.Width,
+            MaxFrameHeight = options.Height,
+            SeqLevelIdx = (byte)level.Level,
+            SeqTierHigh = level.Tier == D3D12_VIDEO_ENCODER_AV1_TIER.D3D12_VIDEO_ENCODER_AV1_TIER_HIGH,
+            Use128x128Superblock = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_128x128_SUPERBLOCK),
+            EnableFilterIntra = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_FILTER_INTRA),
+            EnableIntraEdgeFilter = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_INTRA_EDGE_FILTER),
+            EnableInterintraCompound = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_INTERINTRA_COMPOUND),
+            EnableMaskedCompound = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_MASKED_COMPOUND),
+            EnableWarpedMotion = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_WARPED_MOTION),
+            EnableDualFilter = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_DUAL_FILTER),
+            EnableOrderHint = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_ORDER_HINT_TOOLS),
+            EnableJntComp = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_JNT_COMP),
+            EnableRefFrameMvs = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_FRAME_REFERENCE_MOTION_VECTORS),
+            OrderHintBits = OrderHintBits,
+            EnableSuperres = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_SUPER_RESOLUTION),
+            EnableCdef = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_CDEF_FILTERING),
+            EnableRestoration = Uses(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_LOOP_RESTORATION_FILTER),
+            ColorDescriptionPresent = true,
+            ColorPrimaries = 1,          // BT.709
+            TransferCharacteristics = 1, // BT.709
+            MatrixCoefficients = 1,      // BT.709
+            SeparateUvDeltaQ = true,
+        };
+    }
+
+    private static D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS SelectInterpolationFilter(D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS_FLAGS supported)
+    {
+        // Flag bit n corresponds to filter value n; prefer EIGHTTAP, otherwise the lowest supported.
+        for (var i = 0; i <= (int)D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS.D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS_SWITCHABLE; i++)
+        {
+            if (((int)supported & (1 << i)) != 0)
+                return (D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS)i;
+        }
+
+        return D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS.D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS_EIGHTTAP;
+    }
+
+    private static D3D12_VIDEO_ENCODER_AV1_TX_MODE SelectTxMode(D3D12_VIDEO_ENCODER_AV1_TX_MODE_FLAGS supported)
+    {
+        if ((supported & D3D12_VIDEO_ENCODER_AV1_TX_MODE_FLAGS.D3D12_VIDEO_ENCODER_AV1_TX_MODE_FLAG_SELECT) != 0)
+            return D3D12_VIDEO_ENCODER_AV1_TX_MODE.D3D12_VIDEO_ENCODER_AV1_TX_MODE_SELECT;
+
+        return (supported & D3D12_VIDEO_ENCODER_AV1_TX_MODE_FLAGS.D3D12_VIDEO_ENCODER_AV1_TX_MODE_FLAG_LARGEST) != 0
+            ? D3D12_VIDEO_ENCODER_AV1_TX_MODE.D3D12_VIDEO_ENCODER_AV1_TX_MODE_LARGEST
+            : D3D12_VIDEO_ENCODER_AV1_TX_MODE.D3D12_VIDEO_ENCODER_AV1_TX_MODE_ONLY4x4;
+    }
+
+    private static ulong AlignUp(ulong value, uint alignment) => (value + alignment - 1) / alignment * alignment;
+
+    public void Dispose()
+    {
+        _queue?.WaitIdle();
+        _commandList?.Dispose();
+        _allocator?.Dispose();
+        _queue?.Dispose();
+        _heap?.Dispose();
+        _encoder?.Dispose();
+        _bitstream?.Dispose();
+        _opaqueMetadata?.Dispose();
+        _resolvedMetadata?.Dispose();
+        if (_dpbResources is not null)
+        {
+            foreach (var resource in _dpbResources)
+                resource.Dispose();
+        }
+
+        if (_state is not null)
+            NativeMemory.Free(_state);
+    }
+
+    private struct DpbSlot
+    {
+        public long FrameNumber;
+        public nint Resource;
+        public uint Subresource;
+        public bool IsArraySlice;
+        public uint OrderHint;
+        public uint PictureIndex;
+        public D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE FrameType;
+    }
+
+    /// <summary>Descriptors referenced by pointer from the D3D12 argument structs; allocated once so they never move.</summary>
+    private unsafe struct NativeState
+    {
+        public D3D12_VIDEO_ENCODER_AV1_PROFILE Profile;
+        public D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS Level;
+        public D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS SuggestedLevel;
+        public D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION CodecConfig;
+        public D3D12_VIDEO_ENCODER_AV1_SEQUENCE_STRUCTURE Gop;
+        public D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR Cbr;
+        public D3D12_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC Resolution;
+        public D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES Tiles;
+        public D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA Picture;
+        public D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOLUTION_SUPPORT_LIMITS ResolutionLimits;
+        public fixed long ReferenceTextures[Av1Obu.NumRefFrames];
+        public fixed uint ReferenceSubresources[Av1Obu.NumRefFrames];
+    }
+}
