@@ -20,9 +20,11 @@ public sealed class BitrateController
     private const double ModerateLoss = 0.02;
     private const int MaxFecPercent = 50;
 
-    private readonly long _maxBps;
-    private readonly long _minBps;
+    private readonly long _floorBps;
     private readonly int _fecFloor;
+    private long _maxBps;
+    private long _minBps;
+    private long _requestedMax;
     private double _target;
     private long _lastDecrease = long.MinValue / 2;
     private int _queueIntervals;
@@ -31,6 +33,7 @@ public sealed class BitrateController
     public BitrateController(long maxBps, long minBps, int fecFloorPercent)
     {
         _maxBps = maxBps;
+        _floorBps = minBps;
         _minBps = Math.Min(minBps, maxBps);
         _fecFloor = Math.Clamp(fecFloorPercent, 0, MaxFecPercent);
         _target = maxBps;
@@ -50,9 +53,21 @@ public sealed class BitrateController
 
     public long Decreases { get; private set; }
 
+    /// <summary>A new ceiling, which the rate jumps to with the next feedback report; any thread.</summary>
+    public void SetMaximum(long maxBps) => Interlocked.Exchange(ref _requestedMax, Math.Max(maxBps, 1));
+
     /// <summary>Applies one feedback report; true when <see cref="TargetBps"/> moved by 2% or more, or <see cref="FecPercent"/> changed.</summary>
     public bool OnFeedback(long nowMicros, long intervalMicros, ReadOnlySpan<StreamFeedback> streams)
     {
+        var ceilingChanged = false;
+        if (Interlocked.Exchange(ref _requestedMax, 0) is > 0 and var requested)
+        {
+            _maxBps = requested;
+            _minBps = Math.Min(_floorBps, requested);
+            _target = requested;
+            ceilingChanged = true;
+        }
+
         long received = 0, lost = 0, queue = 0;
         foreach (var stream in streams)
         {
@@ -82,7 +97,7 @@ public sealed class BitrateController
 
         var fec = _fecFloor == 0 ? 0 : Math.Clamp(_fecFloor + (int)Math.Round(Loss * 300), _fecFloor, MaxFecPercent);
         var target = (long)_target;
-        var changed = Math.Abs(target - TargetBps) >= TargetBps / 50 || (target != TargetBps && (target == _maxBps || target == _minBps)) || fec != FecPercent;
+        var changed = ceilingChanged || Math.Abs(target - TargetBps) >= TargetBps / 50 || (target != TargetBps && (target == _maxBps || target == _minBps)) || fec != FecPercent;
         if (changed)
         {
             TargetBps = target;

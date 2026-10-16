@@ -18,6 +18,9 @@ public enum PacketType : byte
 
     /// <summary>Client to host: a frame was lost; predict the next frame from the newest good one.</summary>
     Recovery = 18,
+
+    /// <summary>Client to host: keyboard and mouse events (see <see cref="InputPacket"/>).</summary>
+    Input = 19,
 }
 
 /// <summary>

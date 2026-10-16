@@ -71,7 +71,7 @@ public static class HostConnector
                     return new ClientConnection(connection, control, welcome.HostName, hostFingerprint, paired: false);
                 case PairingRequired:
                     if (pin is not { } value)
-                        throw new ControlProtocolException("The host requires pairing: enter the PIN it shows.");
+                        throw new PairingRequiredException();
 
                     if (!await PinPairing.RunClientAsync(control, value, hostFingerprint, identity.Fingerprint, cancellationToken).ConfigureAwait(false))
                         throw new ControlProtocolException("Pairing failed: the PIN did not match, or another machine is intercepting the connection.");

@@ -22,6 +22,13 @@ public static unsafe class ComInterop
         }
     }
 
+    /// <summary>Wraps a native interface pointer that someone else owns, adding a reference for the wrapper.</summary>
+    public static IComObject<T> Borrow<T>(nint pointer)
+    {
+        ((delegate* unmanaged[Stdcall]<nint, uint>)(*(void***)pointer)[1])(pointer);
+        return Wrap<T>(pointer);
+    }
+
     /// <summary>IUnknown::Release through the vtable.</summary>
     public static uint Release(nint unknown) => ((delegate* unmanaged[Stdcall]<nint, uint>)(*(void***)unknown)[2])(unknown);
 }

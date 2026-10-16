@@ -6,7 +6,10 @@
     <Project Path="src/Quadrant.Capture/Quadrant.Capture.csproj" />
     <Project Path="src/Quadrant.Codec/Quadrant.Codec.csproj" />
     <Project Path="src/Quadrant.Protocol/Quadrant.Protocol.csproj" />
+    <Project Path="src/Quadrant.Input/Quadrant.Input.csproj" />
     <Project Path="src/Quadrant.Transport/Quadrant.Transport.csproj" />
+    <Project Path="src/Quadrant.Client.Core/Quadrant.Client.Core.csproj" />
+    <Project Path="src/Quadrant.Client/Quadrant.Client.csproj" />
     <Project Path="src/Quadrant.Host/Quadrant.Host.csproj" />
     <Project Path="src/Quadrant.Host.Agent/Quadrant.Host.Agent.csproj" />
     <Project Path="src/Quadrant.Host.Service/Quadrant.Host.Service.csproj" />
@@ -16,6 +19,7 @@
     <Project Path="tools/Quadrant.StreamClient/Quadrant.StreamClient.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Quadrant.Client.Tests/Quadrant.Client.Tests.csproj" />
     <Project Path="tests/Quadrant.Codec.Tests/Quadrant.Codec.Tests.csproj" />
     <Project Path="tests/Quadrant.Core.Tests/Quadrant.Core.Tests.csproj" />
     <Project Path="tests/Quadrant.Gpu.Tests/Quadrant.Gpu.Tests.csproj" />

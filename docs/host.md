@@ -9,7 +9,7 @@ Phase 1 of the plan. Until the virtual display driver phase, the host streams it
 | `Quadrant.Capture` | `DdaCapture`: Desktop Duplication into a ring of BGRA textures shared with D3D12, signalled by a shared fence. Skips presents in which nothing on the monitor changed. `DisplayOutputs` lists an adapter's monitors. |
 | `Quadrant.Gpu` | `Nv12Converter`: BGRA to NV12 (limited-range BT.709) compute shader on its own queue, built with DXC at build time. |
 | `Quadrant.Host` | `StreamPipeline`: one monitor's capture → convert → encode chain, with a capture thread and an output thread. `IStreamSink` receives each temporal unit with its timings; `StreamMetrics` summarizes them. |
-| `Quadrant.Host.Agent` | Console process in the interactive session: one pipeline per selected monitor, a status line per stream each second. `serve` streams to a paired client (see [transport.md](transport.md)); `run` streams locally with optional IVF output. Rebuilds a stream when its monitor changes mode. |
+| `Quadrant.Host.Agent` | Console process in the interactive session: one pipeline per selected monitor, a status line per stream each second. `serve` streams to a paired client and replays its keyboard and mouse (see [transport.md](transport.md) and [client.md](client.md)); `run` streams locally with optional IVF output. Rebuilds a stream when its monitor changes mode. |
 | `Quadrant.Host.Service` | Windows service (SYSTEM) that keeps one agent running in the console session, restarting it with backoff and moving it when the console session changes. |
 
 Inside a pipeline the GPU queues chain through fences (D3D11 copy → compute convert → video encode), so the CPU waits only for encoded output. The capture thread submits up to the pipeline depth (default 2) ahead of the output thread. Neither thread allocates per frame, under JIT or NativeAOT.
@@ -35,6 +35,8 @@ sc.exe delete QuadrantHost
 ```
 
 `appsettings.json` sets the agent's arguments (`Agent:Arguments`, default `serve`), its path (`Agent:Path`, default next to the service) and its log folder (`Agent:LogDirectory`, default `logs` next to the service). Each agent start writes its own log file there.
+
+The service's agent runs as SYSTEM and keeps its data in `%ProgramData%\Quadrant\Host` and its certificate in the machine's store. An agent started by hand uses `%LocalAppData%\Quadrant\Host` and the user's store. The two are different hosts to a client, so each needs pairing once; see [transport.md](transport.md#where-identities-and-trust-live). `serve` also advertises the host on the local network unless given `--discovery off`.
 
 The agent stops when the service signals its stop event, and stops itself if the service process disappears, so a crashed or killed service never leaves a capture running.
 

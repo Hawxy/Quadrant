@@ -13,9 +13,15 @@ public enum ControlType : ushort
     SessionStarted = 12,
     StreamStarted = 13,
     StreamEnded = 14,
+    OpenStream = 15,
+    CloseStream = 16,
+    SetBitrate = 17,
     Ping = 20,
     Pong = 21,
     Error = 30,
+    Notice = 31,
+    CursorShape = 40,
+    CursorState = 41,
 }
 
 /// <summary>
@@ -24,7 +30,7 @@ public enum ControlType : ushort
 /// </summary>
 public abstract record ControlMessage
 {
-    public const ushort ProtocolVersion = 1;
+    public const ushort ProtocolVersion = 2;
 
     /// <summary>Upper bound on one message, so a peer cannot make the other side buffer without limit.</summary>
     public const int MaxLength = 64 * 1024;
@@ -55,11 +61,18 @@ public abstract record ControlMessage
             ControlType.StartStreams => StartStreams.ReadFields(ref reader),
             ControlType.SessionStarted => new SessionStarted(reader.ReadUInt16(), reader.ReadBytes(), reader.ReadBytes()),
             ControlType.StreamStarted => new StreamStarted(
-                reader.ReadByte(), reader.ReadString(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32()),
-            ControlType.StreamEnded => new StreamEnded(reader.ReadByte(), reader.ReadString()),
+                reader.ReadByte(), reader.ReadString(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), (short)reader.ReadUInt16()),
+            ControlType.StreamEnded => new StreamEnded(reader.ReadByte(), reader.ReadString(), reader.ReadBool()),
+            ControlType.OpenStream => new OpenStream(reader.ReadString(), (short)reader.ReadUInt16()),
+            ControlType.CloseStream => new CloseStream(reader.ReadByte()),
+            ControlType.SetBitrate => new SetBitrate(reader.ReadUInt32()),
             ControlType.Ping => new Ping(reader.ReadInt64()),
             ControlType.Pong => new Pong(reader.ReadInt64(), reader.ReadInt64()),
             ControlType.Error => new ErrorMessage(reader.ReadString()),
+            ControlType.Notice => new Notice(reader.ReadString()),
+            ControlType.CursorShape => new CursorShape(
+                reader.ReadUInt32(), reader.ReadUInt16(), reader.ReadUInt16(), reader.ReadUInt16(), reader.ReadUInt16(), reader.ReadBytes(), reader.ReadBytes()),
+            ControlType.CursorState => new CursorState(reader.ReadUInt32(), reader.ReadBool()),
             _ => throw new InvalidDataException($"Unknown control message type {(ushort)type}."),
         };
     }
@@ -126,7 +139,14 @@ public sealed record PairResult(bool Paired, string HostName) : ControlMessage
 }
 
 /// <param name="Id">Stable within a host run: "adapter:output".</param>
-public sealed record MonitorInfo(string Id, string Name, uint Width, uint Height, uint RefreshMilliHertz, bool IsPrimary);
+public sealed record MonitorInfo(string Id, string Name, uint Width, uint Height, uint RefreshMilliHertz, bool IsPrimary)
+{
+    /// <summary>The device name without its \\.\ prefix, such as DISPLAY1.</summary>
+    public string DisplayName => Name.TrimStart('\\', '.');
+
+    /// <summary>Size and refresh rate, such as "3440×1440, 280 Hz".</summary>
+    public string Mode => $"{Width}×{Height}, {RefreshMilliHertz / 1000.0:F0} Hz";
+}
 
 /// <summary>Host to client after authentication: the monitors the client can stream.</summary>
 public sealed record MonitorList(IReadOnlyList<MonitorInfo> Monitors) : ControlMessage
@@ -199,8 +219,10 @@ public sealed record SessionStarted(ushort MediaPort, byte[] HostToClientKey, by
     }
 }
 
-/// <summary>Host to client: a stream started. Stream ids are never reused within a session.</summary>
-public sealed record StreamStarted(byte StreamId, string MonitorId, uint Width, uint Height, uint FrameRate, uint RefreshMilliHertz, uint BitrateKbps) : ControlMessage
+/// <summary>Host to client: a stream started. A stream id is reused only after the other 255 have been used.</summary>
+/// <param name="ReplacesStream">The stream this one takes the place of (after a mode change or a switch of monitor), or -1.</param>
+public sealed record StreamStarted(byte StreamId, string MonitorId, uint Width, uint Height, uint FrameRate, uint RefreshMilliHertz, uint BitrateKbps, short ReplacesStream = -1)
+    : ControlMessage
 {
     public override ControlType Type => ControlType.StreamStarted;
 
@@ -213,11 +235,13 @@ public sealed record StreamStarted(byte StreamId, string MonitorId, uint Width, 
         writer.WriteUInt32(FrameRate);
         writer.WriteUInt32(RefreshMilliHertz);
         writer.WriteUInt32(BitrateKbps);
+        writer.WriteUInt16(unchecked((ushort)ReplacesStream));
     }
 }
 
-/// <summary>Host to client: a stream ended; after a mode change a new stream for the same monitor follows.</summary>
-public sealed record StreamEnded(byte StreamId, string Reason) : ControlMessage
+/// <summary>Host to client: a stream ended.</summary>
+/// <param name="Replaced">A <see cref="StreamStarted"/> that replaces this stream follows, so its window should stay.</param>
+public sealed record StreamEnded(byte StreamId, string Reason, bool Replaced = false) : ControlMessage
 {
     public override ControlType Type => ControlType.StreamEnded;
 
@@ -225,7 +249,37 @@ public sealed record StreamEnded(byte StreamId, string Reason) : ControlMessage
     {
         writer.WriteByte(StreamId);
         writer.WriteString(Reason);
+        writer.WriteBool(Replaced);
     }
+}
+
+/// <summary>Client to host, during a session: stream another monitor, optionally in place of a running stream.</summary>
+/// <param name="ReplacesStream">The stream to end once the new one runs, or -1 to add a stream.</param>
+public sealed record OpenStream(string MonitorId, short ReplacesStream) : ControlMessage
+{
+    public override ControlType Type => ControlType.OpenStream;
+
+    protected override void WriteFields(ControlWriter writer)
+    {
+        writer.WriteString(MonitorId);
+        writer.WriteUInt16(unchecked((ushort)ReplacesStream));
+    }
+}
+
+/// <summary>Client to host: stop one stream; the session goes on.</summary>
+public sealed record CloseStream(byte StreamId) : ControlMessage
+{
+    public override ControlType Type => ControlType.CloseStream;
+
+    protected override void WriteFields(ControlWriter writer) => writer.WriteByte(StreamId);
+}
+
+/// <summary>Client to host: a new ceiling for all streams together, in kbit/s.</summary>
+public sealed record SetBitrate(uint MaxBitrateKbps) : ControlMessage
+{
+    public override ControlType Type => ControlType.SetBitrate;
+
+    protected override void WriteFields(ControlWriter writer) => writer.WriteUInt32(MaxBitrateKbps);
 }
 
 /// <summary>Client to host, for clock offset and round-trip time.</summary>
@@ -253,4 +307,51 @@ public sealed record ErrorMessage(string Message) : ControlMessage
     public override ControlType Type => ControlType.Error;
 
     protected override void WriteFields(ControlWriter writer) => writer.WriteString(Message);
+}
+
+/// <summary>Host to client: something to tell the user that does not end the session, such as a monitor that could not be opened.</summary>
+public sealed record Notice(string Message) : ControlMessage
+{
+    public override ControlType Type => ControlType.Notice;
+
+    protected override void WriteFields(ControlWriter writer) => writer.WriteString(Message);
+}
+
+/// <summary>
+/// Host to client: a cursor image, sent once per <paramref name="Id"/> before a <see cref="CursorState"/> uses it.
+/// The fields follow Win32's ICONINFO. <paramref name="Mask"/> is 1 bit per pixel, rows padded to 16 bits, top row
+/// first: the AND mask, followed by the XOR mask when <paramref name="Color"/> is empty (a monochrome cursor, which
+/// can invert the screen). <paramref name="Color"/> is 32-bit BGRA, top row first.
+/// </summary>
+public sealed record CursorShape(uint Id, ushort HotX, ushort HotY, ushort Width, ushort Height, byte[] Mask, byte[] Color) : ControlMessage
+{
+    public override ControlType Type => ControlType.CursorShape;
+
+    public static int MaskStride(int width) => ((width + 15) / 16) * 2;
+
+    /// <summary>A monochrome cursor's mask holds the AND and the XOR rows.</summary>
+    public static int MaskRows(int height, bool monochrome) => monochrome ? height * 2 : height;
+
+    protected override void WriteFields(ControlWriter writer)
+    {
+        writer.WriteUInt32(Id);
+        writer.WriteUInt16(HotX);
+        writer.WriteUInt16(HotY);
+        writer.WriteUInt16(Width);
+        writer.WriteUInt16(Height);
+        writer.WriteBytes(Mask);
+        writer.WriteBytes(Color);
+    }
+}
+
+/// <summary>Host to client: the cursor the host shows now, or that it hides it (as games do while they own the mouse).</summary>
+public sealed record CursorState(uint Id, bool Visible) : ControlMessage
+{
+    public override ControlType Type => ControlType.CursorState;
+
+    protected override void WriteFields(ControlWriter writer)
+    {
+        writer.WriteUInt32(Id);
+        writer.WriteBool(Visible);
+    }
 }

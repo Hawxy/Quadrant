@@ -2,38 +2,37 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Quic;
 using System.Runtime;
+using Quadrant.Client;
 using Quadrant.Protocol;
 using Quadrant.Transport.Control;
+using Quadrant.Transport.Discovery;
 using Quadrant.Transport.Media;
 using Quadrant.Transport.Security;
 
 namespace Quadrant.StreamClient;
 
 /// <summary>
-/// A console client for testing the transport: pairs with a host, receives the chosen monitors' streams, prints
-/// per-stream statistics every second, and optionally writes each stream to an IVF file or drops datagrams on purpose.
+/// A console client for testing: pairs with a host, receives the chosen monitors' streams, prints per-stream
+/// statistics every second, and optionally shows each stream in a window with keyboard and mouse going to the host,
+/// writes each stream to an IVF file, or drops datagrams on purpose.
 /// </summary>
 internal static class Program
 {
     private const string Usage =
-        "Usage: Quadrant.StreamClient connect <host[:port]> [--pin NNNNNN] [--monitors all|ids] [--mbps N (all streams)] [--fec N] [--datagram N] " +
+        "Usage: Quadrant.StreamClient connect <host[:port]> [--view] [--pin NNNNNN] [--monitors all|ids] [--mbps N (all streams)] [--fec N] [--datagram N] " +
         "[--seconds N] [--out DIR] [--drop FRACTION] [--name NAME] [--data DIR]\n" +
         "       Quadrant.StreamClient hosts [--data DIR]\n" +
+        "       Quadrant.StreamClient discover [--seconds N]\n" +
         "       Quadrant.StreamClient forget <fingerprint> [--data DIR]";
 
     private sealed class Options
     {
+        public readonly RemoteSessionOptions Session = new() { ShowWindows = false };
         public string? Host;
         public int? Pin;
         public string Monitors = "all";
-        public double Mbps = 100;
-        public byte Fec = 10;
-        public ushort Datagram = 1400;
         public double Seconds;
         public string? OutputDirectory;
-        public double Drop;
-        public string Name = Environment.MachineName;
-        public string DataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Quadrant", "Client");
     }
 
     private static int Main(string[] args)
@@ -45,15 +44,18 @@ internal static class Program
             return 1;
         }
 
-        var hosts = new TrustStore(Path.Combine(options.DataDirectory, "hosts.txt"));
+        var hosts = RemoteSession.PairedHosts(options.Session);
         switch (args[0])
         {
             case "connect" when options.Host is not null:
-                return ConnectAsync(options, hosts).GetAwaiter().GetResult();
+                return ConnectAsync(options).GetAwaiter().GetResult();
             case "hosts":
                 foreach (var host in hosts.Peers)
                     Console.WriteLine($"{host.Name}  {Identity.Display(host.Fingerprint)}  paired {host.Paired:u}");
 
+                return 0;
+            case "discover":
+                Discover(hosts, TimeSpan.FromSeconds(options.Seconds > 0 ? options.Seconds : 5));
                 return 0;
             case "forget" when options.Host is not null:
                 return hosts.Remove(options.Host.Replace(" ", "", StringComparison.Ordinal)) ? 0 : 1;
@@ -63,7 +65,17 @@ internal static class Program
         }
     }
 
-    private static async Task<int> ConnectAsync(Options options, TrustStore hosts)
+    /// <summary>Prints the hosts advertising on the local network as they appear.</summary>
+    private static void Discover(TrustStore paired, TimeSpan duration)
+    {
+        using var browser = new HostBrowser();
+        browser.Found += host => Console.WriteLine(
+            $"{host.Name}  {host.Address}  {(paired.TryGet(host.Fingerprint, out _) ? "paired" : host.PairingOpen ? "ready to pair" : "pairing closed")}  {Identity.Display(host.Fingerprint)}");
+        browser.Lost += instance => Console.WriteLine($"Gone: {instance}");
+        Thread.Sleep(duration);
+    }
+
+    private static async Task<int> ConnectAsync(Options options)
     {
         using var stop = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
@@ -75,11 +87,10 @@ internal static class Program
         if (options.Seconds > 0)
             stop.CancelAfter(TimeSpan.FromSeconds(options.Seconds));
 
-        using var identity = Identity.LoadOrCreate(Path.Combine(options.DataDirectory, "client.pfx"), options.Name);
-        ClientConnection connection;
+        RemoteSession session;
         try
         {
-            connection = await HostConnector.ConnectAsync(options.Host!, identity, hosts, options.Name, options.Pin, stop.Token);
+            session = await RemoteSession.ConnectAsync(options.Host!, options.Session, options.Pin, stop.Token);
         }
         catch (Exception e) when (e is ControlProtocolException or QuicException or System.Net.Sockets.SocketException)
         {
@@ -87,91 +98,69 @@ internal static class Program
             return 1;
         }
 
-        await using (connection)
+        await using (session)
         {
-            Console.WriteLine($"Connected to {connection.HostName} at {connection.RemoteEndPoint}{(connection.Paired ? ", newly paired" : "")}; host certificate {Identity.Display(connection.HostFingerprint)}.");
+            Console.WriteLine($"Connected to {session.HostName} at {session.RemoteEndPoint}{(session.Paired ? ", newly paired" : "")}; host certificate {Identity.Display(session.HostFingerprint)}.");
+            var chosen = new List<string>();
+            var selection = options.Monitors.Split(',', StringSplitOptions.TrimEntries);
+            foreach (var monitor in session.Monitors)
+            {
+                var selected = options.Monitors == "all" || selection.Contains(monitor.Id);
+                if (selected)
+                    chosen.Add(monitor.Id);
+
+                Console.WriteLine($"  {(selected ? '*' : ' ')} {monitor.Id} {monitor.Name} {monitor.Width}x{monitor.Height} {monitor.RefreshMilliHertz / 1000.0:F0} Hz{(monitor.IsPrimary ? ", primary" : "")}");
+            }
+
+            if (options.Session.ShowWindows)
+                Console.WriteLine("In a stream window, Ctrl+Alt+Shift+F toggles full screen, +M toggles mouse capture, +O opens the menu, +Q disconnects.");
+
+            var observer = new Observer(session, options.OutputDirectory);
+            var printer = PrintAsync(observer, session, stop.Token);
             try
             {
-                return await StreamAsync(connection, options, stop);
+                var reason = await session.RunAsync(chosen, observer, stop.Token);
+                Console.WriteLine(reason);
+                return reason.StartsWith("The host", StringComparison.Ordinal) || reason.StartsWith("The connection", StringComparison.Ordinal) ? 2 : 0;
             }
             catch (ControlProtocolException e)
             {
                 Console.Error.WriteLine($"The host refused the session: {e.Message}");
                 return 2;
             }
+            finally
+            {
+                await stop.CancelAsync();
+                await printer;
+                observer.PrintTotals(session.Media);
+            }
         }
     }
 
-    private static async Task<int> StreamAsync(ClientConnection connection, Options options, CancellationTokenSource stop)
+    /// <summary>Keeps each stream's statistics and IVF file.</summary>
+    private sealed class Observer(RemoteSession session, string? outputDirectory) : IStreamObserver
     {
-        var control = connection.Control;
-        var list = await control.ReceiveAsync<MonitorList>(stop.Token);
-        var chosen = new List<string>();
-        foreach (var monitor in list.Monitors)
-        {
-            var selected = options.Monitors == "all" || options.Monitors.Split(',', StringSplitOptions.TrimEntries).Contains(monitor.Id);
-            if (selected)
-                chosen.Add(monitor.Id);
+        public Dictionary<byte, ReceivedStream> Streams { get; } = [];
 
-            Console.WriteLine($"  {(selected ? '*' : ' ')} {monitor.Id} {monitor.Name} {monitor.Width}x{monitor.Height} {monitor.RefreshMilliHertz / 1000.0:F0} Hz{(monitor.IsPrimary ? ", primary" : "")}");
+        public IVideoFrameSink? OnStreamStarted(StreamStarted started)
+        {
+            var path = outputDirectory is null ? null : Path.Combine(Directory.CreateDirectory(outputDirectory).FullName, $"stream{started.StreamId}-{started.MonitorId.Replace(':', '-')}.ivf");
+            var stream = new ReceivedStream(started, session.Clock, path);
+            lock (Streams)
+                Streams[started.StreamId] = stream;
+
+            Console.WriteLine($"[#{started.StreamId} {started.MonitorId}] {started.Width}x{started.Height} at {started.RefreshMilliHertz / 1000.0:F2} Hz, {started.BitrateKbps / 1000.0:F1} Mbps{(path is null ? "" : $" -> {path}")}");
+            return stream;
         }
 
-        await control.SendAsync(new StartStreams(chosen, (uint)(options.Mbps * 1000), options.Fec, options.Datagram), stop.Token);
-        var session = await control.ReceiveAsync<SessionStarted>(stop.Token);
-        using var media = new ClientMediaChannel(connection.RemoteEndPoint.Address, session.MediaPort, session.HostToClientKey, session.ClientToHostKey) { DropRate = options.Drop };
-        media.Start();
+        public void OnStreamEnded(byte streamId, string reason) => Console.WriteLine($"[#{streamId}] ended: {reason}");
 
-        var clock = new ClockSync();
-        var streams = new Dictionary<byte, ReceivedStream>();
-        var pinger = ClockSync.PingAsync(control, stop.Token);
-        var printer = PrintAsync(streams, media, clock, stop.Token);
-        var exitCode = 0;
-        try
+        public void PrintTotals(ClientMediaChannel? media)
         {
-            while (true)
-            {
-                var message = await control.ReceiveAsync(stop.Token);
-                switch (message)
-                {
-                    case StreamStarted started:
-                        var path = options.OutputDirectory is null ? null : Path.Combine(Directory.CreateDirectory(options.OutputDirectory).FullName, $"stream{started.StreamId}-{started.MonitorId.Replace(':', '-')}.ivf");
-                        var stream = new ReceivedStream(started, clock, path);
-                        lock (streams)
-                            streams[started.StreamId] = stream;
-
-                        stream.Reassembler = media.AddStream(started.StreamId, stream);
-                        Console.WriteLine($"[#{started.StreamId} {started.MonitorId}] {started.Width}x{started.Height} at {started.RefreshMilliHertz / 1000.0:F2} Hz, {started.BitrateKbps / 1000.0:F1} Mbps{(path is null ? "" : $" -> {path}")}");
-                        break;
-                    case StreamEnded ended:
-                        media.RemoveStream(ended.StreamId);
-                        Console.WriteLine($"[#{ended.StreamId}] ended: {ended.Reason}");
-                        break;
-                    case Pong pong:
-                        clock.OnPong(pong.ClientMicros, pong.HostMicros, WireClock.Now);
-                        break;
-                    case ErrorMessage error:
-                        Console.WriteLine($"The host closed the session: {error.Message}");
-                        return 2;
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception e) when (e is QuicException or EndOfStreamException or IOException)
-        {
-            Console.WriteLine($"The connection closed: {e.Message}");
-            exitCode = 2;
-        }
-        finally
-        {
-            await stop.CancelAsync();
-            await Task.WhenAll(pinger, printer).ContinueWith(_ => { }, TaskScheduler.Default);
-            media.Dispose();
             Console.WriteLine();
-            lock (streams)
+            lock (Streams)
             {
-                foreach (var stream in streams.Values)
+                foreach (var stream in Streams.Values)
                 {
                     var total = stream.Reassembler?.Total ?? default;
                     Console.WriteLine($"[#{stream.Started.StreamId} {stream.Started.MonitorId}] Total: {stream.Frames} frames, present-to-received p50 {stream.TotalPresentToReceivedP50 / 1000.0:F1} p99 {stream.TotalPresentToReceivedP99 / 1000.0:F1} ms, " +
@@ -180,15 +169,14 @@ internal static class Program
                 }
             }
 
-            if (media.DatagramsDropped > 0)
+            if (media is { DatagramsDropped: > 0 })
                 Console.WriteLine($"Dropped {media.DatagramsDropped} of {media.DatagramsDropped + media.DatagramsReceived} datagrams on purpose.");
         }
-
-        return exitCode;
     }
 
-    private static async Task PrintAsync(Dictionary<byte, ReceivedStream> streams, ClientMediaChannel media, ClockSync clock, CancellationToken cancellationToken)
+    private static async Task PrintAsync(Observer observer, RemoteSession session, CancellationToken cancellationToken)
     {
+        var streams = observer.Streams;
         var previous = new Dictionary<byte, Quadrant.Transport.Media.VideoReassembler.Counters>();
         try
         {
@@ -199,17 +187,22 @@ internal static class Program
                 {
                     foreach (var (id, stream) in streams)
                     {
+                        stream.Reassembler ??= session.Media?.Reassembler(id);
                         var total = stream.Reassembler?.Total ?? default;
                         previous.TryGetValue(id, out var last);
                         previous[id] = total;
                         var latest = stream.Latest;
-                        var network = $"lost {total.PacketsLost - last.PacketsLost} pkt, repaired {total.FramesRepaired - last.FramesRepaired}, lost {total.FramesLost - last.FramesLost}, " +
-                            $"discarded {total.FramesDiscarded - last.FramesDiscarded}, recoveries {total.Recoveries - last.Recoveries}";
+                        var delta = total - last;
+                        var network = $"lost {delta.PacketsLost} pkt, repaired {delta.FramesRepaired}, lost {delta.FramesLost}, " +
+                            $"discarded {delta.FramesDiscarded}, recoveries {delta.Recoveries}";
                         var line = latest.Timestamp == 0 || Stopwatch.GetElapsedTime(latest.Timestamp) > TimeSpan.FromSeconds(1.5)
                             ? $"idle  {network}"
                             : $"{latest.FramesPerSecond,4:F0} fps {latest.Mbps,6:F1} Mbps  present-to-received p50 {latest.PresentToReceivedP50 / 1000.0:F1} p99 {latest.PresentToReceivedP99 / 1000.0:F1} ms  " +
                               $"encoded-to-received p50 {latest.OutputToReceivedP50 / 1000.0:F2} ms  key {latest.KeyFrames}  {network}";
-                        Console.WriteLine($"[#{id} {stream.Started.MonitorId}] {line}  rtt {clock.RoundTripMicros / 1000.0:F2} ms");
+                        var view = session.Views.FirstOrDefault(v => v.Started.StreamId == id);
+                        var shown = view is null ? "" : $"  shown {view.Latest.FramesPerSecond:F0} fps, decode p50 {view.Latest.DecodeP50 / 1000.0:F2} ms, received-to-shown p50 {view.Latest.ReceivedToShownP50 / 1000.0:F2} ms, " +
+                            $"present-to-shown p50 {view.Latest.HostPresentToShownP50 / 1000.0:F1} p99 {view.Latest.HostPresentToShownP99 / 1000.0:F1} ms";
+                        Console.WriteLine($"[#{id} {stream.Started.MonitorId}] {line}  rtt {session.Clock.RoundTripMicros / 1000.0:F2} ms{shown}");
                     }
                 }
             }
@@ -232,6 +225,12 @@ internal static class Program
                 continue;
             }
 
+            if (name == "--view")
+            {
+                options.Session.ShowWindows = true;
+                continue;
+            }
+
             if (i + 1 >= args.Length)
                 return false;
 
@@ -240,14 +239,14 @@ internal static class Program
             {
                 case "--pin" when PinPairing.TryParse(value, out var pin): options.Pin = pin; break;
                 case "--monitors": options.Monitors = value; break;
-                case "--mbps": options.Mbps = double.Parse(value, inv); break;
-                case "--fec": options.Fec = byte.Parse(value, inv); break;
-                case "--datagram": options.Datagram = ushort.Parse(value, inv); break;
+                case "--mbps": options.Session.MaxMbps = double.Parse(value, inv); break;
+                case "--fec": options.Session.FecPercent = byte.Parse(value, inv); break;
+                case "--datagram": options.Session.MaxDatagram = ushort.Parse(value, inv); break;
                 case "--seconds": options.Seconds = double.Parse(value, inv); break;
                 case "--out": options.OutputDirectory = value; break;
-                case "--drop": options.Drop = double.Parse(value, inv); break;
-                case "--name": options.Name = value; break;
-                case "--data": options.DataDirectory = value; break;
+                case "--drop": options.Session.DropRate = double.Parse(value, inv); break;
+                case "--name": options.Session.ClientName = value; break;
+                case "--data": options.Session.DataDirectory = value; break;
                 default: return false;
             }
         }

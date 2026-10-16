@@ -118,6 +118,46 @@ public class VideoTransportTests
         return bytes;
     }
 
+    [Test]
+    public async Task A_reused_stream_id_carries_on_its_datagram_numbers()
+    {
+        // The datagram header is the AES-GCM nonce, so a stream id that comes back must not start again at zero.
+        using var socket = new MediaSocket();
+        using var channel = new HostMediaChannel(socket, PacketCipher.NewKey(), PacketCipher.NewKey(), new NoEvents());
+        ulong used;
+        using (var first = channel.CreateStream(4, MaxDatagram, 10, 64 * 1024))
+        {
+            first.Send(0, new FrameInfo(-1, 0, 0), Content(20_000, 1));
+            used = first.NextSequence;
+        }
+
+        using var second = channel.CreateStream(4, MaxDatagram, 10, 64 * 1024);
+        using var other = channel.CreateStream(5, MaxDatagram, 10, 64 * 1024);
+
+        await Assert.That(used).IsGreaterThan(0UL);
+        await Assert.That(second.NextSequence).IsEqualTo(used);
+        await Assert.That(other.NextSequence).IsEqualTo(0UL);
+    }
+
+    private sealed class NoEvents : IHostMediaEvents
+    {
+        public void OnClientAddress(System.Net.SocketAddress address)
+        {
+        }
+
+        public void OnFeedback(long intervalMicros, ReadOnlySpan<StreamFeedback> streams)
+        {
+        }
+
+        public void OnRecovery(byte stream, in RecoveryRequest request)
+        {
+        }
+
+        public void OnInput(ReadOnlySpan<byte> body)
+        {
+        }
+    }
+
     /// <summary>Packetizer and reassembler joined in memory, with a drop filter in between.</summary>
     private sealed class Link : IDatagramSender, IDisposable
     {

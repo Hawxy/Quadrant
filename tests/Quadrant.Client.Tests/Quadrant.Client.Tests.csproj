@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Quadrant.Client.Core\Quadrant.Client.Core.csproj" />
+    <PackageReference Include="TUnit" />
+  </ItemGroup>
+</Project>

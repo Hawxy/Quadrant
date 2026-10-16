@@ -5,7 +5,10 @@ using Quadrant.Protocol;
 namespace Quadrant.Transport.Control;
 
 /// <summary>The peer sent an <see cref="ErrorMessage"/> or a message the protocol does not allow at that point.</summary>
-public sealed class ControlProtocolException(string message) : Exception(message);
+public class ControlProtocolException(string message) : Exception(message);
+
+/// <summary>The host does not know this client, so connecting needs the PIN the host shows.</summary>
+public sealed class PairingRequiredException() : ControlProtocolException("The host requires pairing: enter the PIN it shows.");
 
 /// <summary>
 /// Length-prefixed <see cref="ControlMessage"/>s over one bidirectional stream (a QUIC stream, or a pipe in tests).

@@ -1,5 +1,8 @@
+using System.ComponentModel;
 using System.Globalization;
+using System.Security.Cryptography.X509Certificates;
 using Quadrant.Transport.Control;
+using Quadrant.Transport.Discovery;
 using Quadrant.Transport.Media;
 using Quadrant.Transport.Security;
 
@@ -13,15 +16,39 @@ internal enum PairingMode
     Off,
 }
 
+internal enum InputMode
+{
+    On,
+    Off,
+
+    /// <summary>Print the client's input instead of injecting it, for testing against the host's own desktop.</summary>
+    Log,
+}
+
 internal sealed class ServeOptions
 {
     public int Port = QuicSettings.DefaultPort;
-    public string DataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Quadrant", "Host");
+    public string DataDirectory = DefaultDataDirectory;
     public PairingMode Pairing = PairingMode.Auto;
+    public InputMode Input = InputMode.On;
+    public bool Discovery = true;
     public string HostName = Environment.MachineName;
     public double MaxMbps = 100;
     public double MinMbps = 2;
     public EncoderOptions Encoder = new();
+
+    /// <summary>The agent the service starts runs as SYSTEM and keeps its identity on the machine; one started by hand keeps its own.</summary>
+    public static bool IsSystem
+    {
+        get
+        {
+            using var self = System.Security.Principal.WindowsIdentity.GetCurrent();
+            return self.IsSystem;
+        }
+    }
+
+    private static string DefaultDataDirectory => Path.Combine(
+        Environment.GetFolderPath(IsSystem ? Environment.SpecialFolder.CommonApplicationData : Environment.SpecialFolder.LocalApplicationData), "Quadrant", "Host");
 }
 
 /// <summary>
@@ -31,7 +58,7 @@ internal sealed class ServeOptions
 internal static class ServeCommand
 {
     private const string Usage =
-        "Options: --port N (control; media uses N+1) --data DIR --pairing auto|on|off --name NAME --max-mbps N (all streams) --min-mbps N " +
+        "Options: --port N (control; media uses N+1) --data DIR --pairing auto|on|off --input on|off|log --discovery on|off --name NAME --max-mbps N (all streams) --min-mbps N " +
         EncoderOptions.Usage + " " + AgentLifetime.Usage;
 
     public static int Execute(ReadOnlySpan<string> args)
@@ -47,7 +74,9 @@ internal static class ServeCommand
     private static async Task<int> RunAsync(ServeOptions options, AgentLifetime lifetime)
     {
         using var catalog = new MonitorCatalog();
-        using var identity = Identity.LoadOrCreate(Path.Combine(options.DataDirectory, "host.pfx"), options.HostName);
+        SecureDirectory.Prepare(options.DataDirectory);
+        using var identity = Identity.LoadOrCreate(
+            Path.Combine(options.DataDirectory, "identity.txt"), options.HostName, ServeOptions.IsSystem ? StoreLocation.LocalMachine : StoreLocation.CurrentUser, IdentityRole.Server);
         var clients = new TrustStore(Path.Combine(options.DataDirectory, "clients.txt"));
         var pairing = new PairingWindow();
         pairing.PinChanged += pin => Console.WriteLine(pin is null ? "Pairing is closed." : $"Pairing PIN: {pin}");
@@ -58,7 +87,8 @@ internal static class ServeCommand
         await using var listener = await HostListener.StartAsync(new HostListenerOptions(identity, clients, options.HostName, pairing) { Port = options.Port });
         listener.Rejected += (endPoint, reason) => Console.WriteLine($"Turned away {endPoint}: {reason}");
         Console.WriteLine($"Host '{options.HostName}' listening on UDP {listener.LocalEndPoint.Port} (control) and {media.Port} (media).");
-        Console.WriteLine($"Host certificate {Identity.Display(identity.Fingerprint)}; {clients.Peers.Count} paired client(s).");
+        using var advertiser = options.Discovery ? Advertise(options.HostName, identity.Fingerprint, (ushort)listener.LocalEndPoint.Port, pairing) : null;
+        Console.WriteLine($"Host certificate {Identity.Display(identity.Fingerprint)} (key in {identity.KeyProvider}); {clients.Peers.Count} paired client(s).");
 
         while (!lifetime.IsStopping)
         {
@@ -87,6 +117,42 @@ internal static class ServeCommand
         }
 
         return 0;
+    }
+
+    /// <summary>Advertises the host on the local network, again whenever pairing opens or closes.</summary>
+    private static HostAdvertiser? Advertise(string hostName, string fingerprint, ushort port, PairingWindow pairing)
+    {
+        var advertiser = new HostAdvertiser();
+        advertiser.Failed += error => Console.WriteLine($"Local network discovery failed (error {error}); clients can still connect by address.");
+        var open = pairing.Pin is not null;
+        try
+        {
+            advertiser.Advertise(hostName, fingerprint, port, open);
+        }
+        catch (Win32Exception e)
+        {
+            Console.WriteLine($"Local network discovery is unavailable: {e.Message}");
+            advertiser.Dispose();
+            return null;
+        }
+
+        pairing.PinChanged += pin =>
+        {
+            if ((pin is not null) == open)
+                return;
+
+            open = pin is not null;
+            try
+            {
+                advertiser.Advertise(hostName, fingerprint, port, open);
+            }
+            catch (Win32Exception e)
+            {
+                Console.WriteLine($"Could not update the local network advertisement: {e.Message}");
+            }
+        };
+
+        return advertiser;
     }
 
     /// <summary>The host streams to one client at a time; others are told so while a session runs.</summary>
@@ -120,6 +186,8 @@ internal static class ServeCommand
                 case "--max-mbps": parsed.MaxMbps = double.Parse(value, inv); return true;
                 case "--min-mbps": parsed.MinMbps = double.Parse(value, inv); return true;
                 case "--pairing" when Enum.TryParse<PairingMode>(value, ignoreCase: true, out var mode) && Enum.IsDefined(mode): parsed.Pairing = mode; return true;
+                case "--discovery" when value is "on" or "off": parsed.Discovery = value == "on"; return true;
+                case "--input" when Enum.TryParse<InputMode>(value, ignoreCase: true, out var input) && Enum.IsDefined(input): parsed.Input = input; return true;
                 default: return false;
             }
         });

@@ -17,10 +17,7 @@ public sealed unsafe class MfAv1Encoder : IDisposable
 {
     private const uint METransformNeedInput = 601;
     private const uint METransformHaveOutput = 602;
-    private const uint MfETransformStreamChange = 0xC00D6D61;
     private const long HundredNanosecondsPerSecond = 10_000_000;
-
-    private static readonly Lazy<HRESULT> Startup = new(() => Functions.MFStartup(Constants.MF_VERSION, Constants.MFSTARTUP_FULL));
 
     private static readonly (string Name, Guid Api)[] ProbedControls =
     [
@@ -68,7 +65,7 @@ public sealed unsafe class MfAv1Encoder : IDisposable
 
     public MfAv1Encoder(ID3D11Device device, Av1EncoderOptions options, uint vendorId)
     {
-        Startup.Value.ThrowOnError();
+        MediaFoundation.Startup();
         _options = options;
         _frameDuration = HundredNanosecondsPerSecond * options.FrameRateDenominator / options.FrameRateNumerator;
         _ltrFrames = new long[options.LtrFrames];
@@ -162,7 +159,7 @@ public sealed unsafe class MfAv1Encoder : IDisposable
     /// <summary>Lists hardware AV1 encoder transforms that accept NV12.</summary>
     public static List<MfEncoderInfo> EnumerateHardwareEncoders()
     {
-        Startup.Value.ThrowOnError();
+        MediaFoundation.Startup();
         var result = new List<MfEncoderInfo>();
         foreach (var activate in EnumerateActivates())
         {
@@ -287,7 +284,7 @@ public sealed unsafe class MfAv1Encoder : IDisposable
             if (_outputBuffers[0].pEvents != 0)
                 Marshal.Release(_outputBuffers[0].pEvents);
 
-            if (hr.UValue == MfETransformStreamChange)
+            if (hr.UValue == MediaFoundation.TransformStreamChange)
             {
                 // The encoder renegotiated its output type (for example to add the sequence header); accept its choice.
                 _transform.Object.GetOutputAvailableType(0, 0, out var available).ThrowOnError();

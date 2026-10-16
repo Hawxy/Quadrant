@@ -157,16 +157,16 @@ public sealed class VideoReassembler
     /// <summary>This feedback interval's statistics; starts the next interval.</summary>
     public StreamFeedback TakeFeedback()
     {
-        var last = _atFeedback;
+        var delta = _total - _atFeedback;
         var feedback = new StreamFeedback(
             _stream,
-            (uint)(_total.Packets - last.Packets),
-            (uint)Math.Max(0, _total.PacketsLost - last.PacketsLost),
-            (uint)(_total.FramesCompleted - last.FramesCompleted),
-            (uint)(_total.FramesRepaired - last.FramesRepaired),
-            (uint)(_total.FramesLost - last.FramesLost),
+            (uint)delta.Packets,
+            (uint)Math.Max(0, delta.PacketsLost),
+            (uint)delta.FramesCompleted,
+            (uint)delta.FramesRepaired,
+            (uint)delta.FramesLost,
             (int)Math.Min(_maxQueueDelayMicros, int.MaxValue),
-            (uint)Math.Min(_total.Bytes - last.Bytes, uint.MaxValue));
+            (uint)Math.Min(delta.Bytes, uint.MaxValue));
         _atFeedback = _total;
         _maxQueueDelayMicros = 0;
         return feedback;
@@ -316,7 +316,18 @@ public sealed class VideoReassembler
         long FramesRepaired,
         long FramesLost,
         long FramesDiscarded,
-        long Recoveries);
+        long Recoveries)
+    {
+        public static Counters operator -(in Counters a, in Counters b) => new(
+            a.Packets - b.Packets,
+            a.PacketsLost - b.PacketsLost,
+            a.Bytes - b.Bytes,
+            a.FramesCompleted - b.FramesCompleted,
+            a.FramesRepaired - b.FramesRepaired,
+            a.FramesLost - b.FramesLost,
+            a.FramesDiscarded - b.FramesDiscarded,
+            a.Recoveries - b.Recoveries);
+    }
 
     private sealed class FrameSlot
     {

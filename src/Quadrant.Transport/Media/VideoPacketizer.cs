@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Quadrant.Protocol;
 using Quadrant.Transport.Fec;
 
@@ -17,8 +18,8 @@ public sealed class VideoPacketizer : IDisposable
     private readonly int _maxShard;
     private readonly byte[] _datagram;
     private readonly byte[] _parity;
+    private readonly StrongBox<ulong> _sequence;
     private byte[] _payload;
-    private ulong _sequence;
     private int _fecPercent;
     private long _newestFrame = -1;
     private long _bytes;
@@ -26,8 +27,11 @@ public sealed class VideoPacketizer : IDisposable
     /// <param name="cipher">Seals this stream's datagrams; the packetizer owns it.</param>
     /// <param name="maxDatagram">Largest UDP payload to send.</param>
     /// <param name="frameCapacity">Frame size the payload buffer starts at; a larger frame grows it once.</param>
-    public VideoPacketizer(byte stream, PacketCipher cipher, IDatagramSender sender, int maxDatagram, int fecPercent, int frameCapacity = 256 * 1024)
+    /// <param name="sequence">The stream id's next datagram number, shared by every packetizer that uses the id, so a reused id never repeats a nonce.</param>
+    public VideoPacketizer(
+        byte stream, PacketCipher cipher, IDatagramSender sender, int maxDatagram, int fecPercent, int frameCapacity = 256 * 1024, StrongBox<ulong>? sequence = null)
     {
+        _sequence = sequence ?? new StrongBox<ulong>();
         _maxShard = maxDatagram - VideoShardHeader.PayloadOffset - MediaPacket.TagLength;
         ArgumentOutOfRangeException.ThrowIfLessThan(_maxShard, 64, nameof(maxDatagram));
         _stream = stream;
@@ -52,6 +56,9 @@ public sealed class VideoPacketizer : IDisposable
     public long NewestFrame => Volatile.Read(ref _newestFrame);
 
     public long BytesSent => Volatile.Read(ref _bytes);
+
+    /// <summary>The sequence number of the next datagram.</summary>
+    internal ulong NextSequence => _sequence.Value;
 
     public void Send(long frame, in FrameInfo info, ReadOnlySpan<byte> temporalUnit)
     {
@@ -110,12 +117,13 @@ public sealed class VideoPacketizer : IDisposable
     private void SendShard(in VideoShardHeader header, ReadOnlySpan<byte> shard)
     {
         var datagram = _datagram.AsSpan();
-        MediaPacket.WriteHeader(datagram, PacketType.Video, _stream, _sequence++);
+        MediaPacket.WriteHeader(datagram, PacketType.Video, _stream, _sequence.Value++);
         header.Write(datagram[MediaPacket.HeaderLength..]);
         var length = _cipher.Seal(datagram, VideoShardHeader.PayloadOffset, shard);
         _sender.Send(datagram[..length]);
         Volatile.Write(ref _bytes, _bytes + length);
     }
 
+    /// <summary>Call once the stream's sender has stopped.</summary>
     public void Dispose() => _cipher.Dispose();
 }

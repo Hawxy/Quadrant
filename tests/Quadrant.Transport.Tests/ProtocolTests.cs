@@ -19,10 +19,18 @@ public class ProtocolTests
             new StartStreams(["0:0", "0:1"], 60_000, 10, 1400),
             new SessionStarted(47601, new byte[32], Enumerable.Repeat((byte)7, 32).ToArray()),
             new StreamStarted(3, "0:0", 3440, 1440, 280, 280_000, 30_000),
-            new StreamEnded(3, "mode change"),
+            new StreamStarted(4, "0:0", 2560, 1440, 280, 280_000, 30_000, ReplacesStream: 3),
+            new StreamEnded(3, "mode change", Replaced: true),
+            new OpenStream("0:1", ReplacesStream: 4),
+            new OpenStream("0:1", ReplacesStream: -1),
+            new CloseStream(4),
+            new SetBitrate(80_000),
+            new Notice("busy"),
             new Ping(123),
             new Pong(123, -456),
             new ErrorMessage("nope"),
+            new CursorShape(5, 3, 4, 32, 32, new byte[CursorShape.MaskStride(32) * 32], new byte[32 * 32 * 4]),
+            new CursorState(5, Visible: false),
         ];
 
         var writer = new ControlWriter();
@@ -43,6 +51,29 @@ public class ProtocolTests
 
         var list = (MonitorList)ControlMessage.Read(Serialize(messages[5]));
         await Assert.That(list.Monitors[1]).IsEqualTo(((MonitorList)messages[5]).Monitors[1]);
+    }
+
+    [Test]
+    public async Task Input_packets_round_trip_with_key_state()
+    {
+        var keys = new byte[InputPacket.KeyStateLength];
+        var extendedRight = InputPacket.KeyCode(0x4D, extended: true);
+        InputPacket.SetDown(keys, extendedRight, true);
+        InputPacket.SetDown(keys, 0x1E, true);
+        InputPacket.SetDown(keys, 0x1E, false);
+        var events = new[] { new InputEvent(InputEventKind.KeyDown, 0, extendedRight, 0, 0), new InputEvent(InputEventKind.MoveAbsolute, 2, 0, 1439, -5) };
+        var body = new byte[InputPacket.Length(events.Length)];
+        InputPacket.WriteHeader(body, 41, events.Length, 0b101, keys);
+        for (var i = 0; i < events.Length; i++)
+            InputPacket.WriteEvent(body, i, events[i]);
+
+        await Assert.That(InputPacket.TryReadHeader(body, out var newest, out var count, out var buttons)).IsTrue();
+        await Assert.That((newest, count, buttons)).IsEqualTo((41u, 2, (byte)0b101));
+        await Assert.That(InputPacket.Event(body, 1)).IsEqualTo(events[1]);
+        await Assert.That(InputPacket.IsDown(InputPacket.KeyState(body), extendedRight)).IsTrue();
+        await Assert.That(InputPacket.IsDown(InputPacket.KeyState(body), 0x4D)).IsFalse();
+        await Assert.That(InputPacket.IsDown(InputPacket.KeyState(body), 0x1E)).IsFalse();
+        await Assert.That(InputPacket.TryReadHeader(body.AsSpan(0, body.Length - 1), out _, out _, out _)).IsFalse();
     }
 
     [Test]

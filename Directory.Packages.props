@@ -10,6 +10,9 @@
     <PackageVersion Include="Microsoft.Direct3D.D3D12" Version="$(D3D12AgilityVersion)" />
     <PackageVersion Include="Microsoft.Direct3D.DXC" Version="1.9.2609.5" />
     <PackageVersion Include="Microsoft.Extensions.Hosting.WindowsServices" Version="11.0.0-rc.2.26504.105" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.InteractiveExperiences" Version="2.1.9" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.Runtime" Version="2.5.1" />
+    <PackageVersion Include="Microsoft.WindowsAppSDK.WinUI" Version="2.3.9" />
     <PackageVersion Include="TUnit" Version="1.75.0" />
   </ItemGroup>
 </Project>

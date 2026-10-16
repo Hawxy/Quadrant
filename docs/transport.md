@@ -7,7 +7,7 @@ Phase 2 of the plan. The host agent's `serve` command waits for a client over QU
 | Project | Role |
 |---|---|
 | `Quadrant.Protocol` | Wire formats: media datagram headers, `FrameInfo`, feedback, recovery and status bodies, and the control messages with their codec. |
-| `Quadrant.Transport` | `ReedSolomon` (FEC), `PacketCipher` (AES-GCM), `VideoPacketizer` and `VideoReassembler`, the host and client media channels, `BitrateController`, `Identity` and `TrustStore`, `PinPairing`, `ControlChannel`, `HostListener` and `HostConnector`. |
+| `Quadrant.Transport` | `ReedSolomon` (FEC), `PacketCipher` (AES-GCM), `VideoPacketizer` and `VideoReassembler`, the host and client media channels, `BitrateController`, `Identity`, `TrustStore` and `SecureDirectory`, `PinPairing`, `ControlChannel`, `HostListener` and `HostConnector`, `HostAdvertiser` and `HostBrowser` (local network discovery). |
 | `Quadrant.Host.Agent` | `serve`: one client session at a time. Each selected monitor's `StreamPipeline` sends through a `VideoPacketizer` on its output thread. |
 | `tools/Quadrant.StreamClient` | Pairs, receives, prints per-stream statistics, writes IVF files, and can drop datagrams on purpose. |
 
@@ -15,7 +15,7 @@ The control listener runs in the agent for now. Moving it into the service, so a
 
 ## Connection and pairing
 
-QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control stream. Both sides present self-signed ECDSA P-256 certificates (`host.pfx` and `client.pfx` in their data folders). Trust is a pinned SHA-256 fingerprint, not a certificate chain:
+QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control stream. Both sides present self-signed ECDSA P-256 certificates. Trust is a pinned SHA-256 fingerprint, not a certificate chain:
 
 - The host keeps `clients.txt`. A client whose certificate is listed gets `Welcome`.
 - The client keeps `hosts.txt`. It refuses a host it does not know, and then asks to pair (`Hello.RequestPairing`) even if the host already trusts it, because any host can say `Welcome`.
@@ -27,7 +27,49 @@ QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control
 - **Guessing:** an attacker must commit to each bit before it can learn it, so it passes all 20 rounds with probability 2^-20.
 - **Leaks:** a failed attempt reveals at most the bits before the failure. The host takes a new PIN after every attempt, whatever the outcome, and pairs one client at a time.
 
-After authentication the host sends `MonitorList`; the client answers `StartStreams` with the monitor ids, its bitrate ceiling, FEC floor and datagram size. The host then sends `SessionStarted` with the media port (control port + 1) and two fresh AES-256 keys, one per direction. A `StreamStarted` per monitor follows. Stream ids are never reused within a session, so nonces never repeat. `Ping`/`Pong` on the control stream give the clock offset for latency figures.
+### Where identities and trust live
+
+- **Certificates** sit in the Windows certificate store, and each data folder's `identity.txt` names its certificate by thumbprint. The private keys are CNG keys that cannot be exported.
+  - The client's key is created in the TPM (Microsoft Platform Crypto Provider) when there is one, so it cannot be copied off the machine even by an administrator. It costs a TPM signature per handshake: a reconnect takes about 80 ms on loopback.
+  - The host's key is in the software key storage provider, still not exportable, because Schannel cannot use a TPM key for the server side of a handshake (finding 9).
+  - The agent the service starts runs as SYSTEM and keeps its certificate in the machine's store (`LocalMachine\My`), usable by SYSTEM and Administrators only. An agent started by hand, and every client, uses the user's store (`CurrentUser\My`).
+- **Trust lists** (`clients.txt`, `hosts.txt`) hold fingerprints, which are not secret, but whoever can change them decides who is trusted. `SecureDirectory` gives the data folder an access list of its owner, SYSTEM and Administrators only, with inheritance cut off. It refuses a folder that another account created first, so nobody can plant a trust list in `%ProgramData%` before the service runs.
+- **Data folders.** The SYSTEM agent uses `%ProgramData%\Quadrant\Host`, an agent started by hand `%LocalAppData%\Quadrant\Host`, and the client `%LocalAppData%\Quadrant\Client`.
+
+### Session
+
+After authentication the host sends `MonitorList`; the client answers `StartStreams` with the monitor ids, its bitrate ceiling, FEC floor and datagram size. The host then sends `SessionStarted` with the media port (control port + 1) and two fresh AES-256 keys, one per direction. A `StreamStarted` per monitor follows. `Ping`/`Pong` on the control stream give the clock offset for latency figures, and `CursorShape`/`CursorState` carry the host's cursor.
+
+During the session the client can change its streams:
+
+- `OpenStream` adds a monitor, or replaces a running stream with another monitor.
+- `CloseStream` ends one stream; the session goes on.
+- `SetBitrate` moves the ceiling for all streams together. The rate jumps to it with the next feedback report.
+
+The host answers a replacement in order:
+
+1. It creates the new pipeline first, so a monitor that fails to open leaves the old stream running.
+2. It sends `StreamEnded` with `Replaced` set.
+3. It sends `StreamStarted` naming the stream it replaces, and the client points the same window at the new stream.
+
+A restart after a mode change works the same way. Problems that do not end the session, such as a monitor already streaming, come back as a `Notice`.
+
+Stream ids go round and come back only after the other 255 have been used, so a late datagram of an old stream does not reach a new one. A reused id carries on from its last datagram number instead of starting at zero, since the header is the AES-GCM nonce and must never repeat under the session's key. The protocol version is 2.
+
+## Local network discovery
+
+The host advertises `_quadrant._udp.local` through the Windows mDNS responder (`DnsServiceRegister`), and the client browses for it (`DnsServiceBrowse`, then `DnsServiceResolve` for each instance).
+
+- **No new port or firewall rule.** Windows already owns UDP 5353 and its "mDNS (UDP-In)" rule is on for private networks, so the host is found there and stays silent on public ones.
+- **Instance name.** The host's name plus the first 8 hex digits of its fingerprint, so two hosts with the same name stay apart.
+- **TXT record.**
+  - `v`: the protocol version.
+  - `name`: the host's name.
+  - `fp`: the full certificate fingerprint.
+  - `pair`: `1` while the pairing window is open. The host registers again whenever pairing opens or closes.
+- **Browsing.** The browse restarts every 5 s. A host that withdraws (a goodbye with TTL 0) disappears at once, and one that stops answering after 16 s.
+- **Trust.** Discovery is a hint only. Nothing in the advertisement is authenticated: connecting still checks the certificate against the paired fingerprint, or asks for the PIN. A forged advertisement can only cause a failed connection or a PIN prompt.
+- **Opting out.** `serve --discovery off` turns advertising off.
 
 ## Media datagrams
 
@@ -40,6 +82,7 @@ Every datagram starts with a 12-byte header: type, stream, version, a reserved b
 | `Hello` (16) | client → host | client time; every 50 ms until media arrives, then every second |
 | `Feedback` (17) | client → host | per stream every 50 ms: packets received and lost, frames completed, repaired and lost, queue delay, bytes |
 | `Recovery` (18) | client → host | the newest lost frame and the last good frame |
+| `Input` (19) | client → host | the newest 16 keyboard and mouse events, plus the full key and button state (see [client.md](client.md)) |
 
 The host learns the client's media address from its first datagram that authenticates, so the client needs no open inbound port and simple NAT works. Client datagrams must have rising sequence numbers per type, which stops replays.
 
@@ -64,12 +107,13 @@ A frame's payload is a 24-byte `FrameInfo` (reference frame, or -1 for a key fra
 ## Running
 
 ```
-Quadrant.Host.Agent serve [--port 47600] [--pairing auto|on|off] [--max-mbps 100] [--data DIR]
+Quadrant.Host.Agent serve [--port 47600] [--pairing auto|on|off] [--discovery on|off] [--max-mbps 100] [--data DIR]
 Quadrant.StreamClient connect <host[:port]> --pin <PIN> [--monitors all|0:0,...] [--mbps 100] [--fec 10] [--seconds N] [--out DIR] [--drop 0.03]
+Quadrant.StreamClient discover [--seconds N]
 Quadrant.StreamClient hosts
 ```
 
-The host's data folder defaults to `%ProgramData%\Quadrant\Host` and the client's to `%LocalAppData%\Quadrant\Client`. Across machines, the host needs inbound UDP 47600 and 47601 open in its firewall. The service runs `serve` by default (`Agent:Arguments` in `appsettings.json`).
+Across machines, the host needs inbound UDP 47600 and 47601 open in its firewall. The service runs `serve` by default (`Agent:Arguments` in `appsettings.json`).
 
 ## Measurements
 
@@ -84,17 +128,23 @@ Loopback on one machine (RTX 5070 Ti; `DISPLAY3` 3440x1440 at 280 Hz, `DISPLAY2`
 | Allocations | Host output threads (pipeline plus packetizer) allocate 0 B/s after a session's first second (56 to 112 B in it), JIT and NativeAOT. `VideoPacketizer` with `VideoReassembler` allocates nothing over 2000 frames with 1/7 losses (unit test). |
 | NativeAOT | Agent and client publish without warnings; QUIC and pairing work in both. |
 | Sessions | A second client is told the host is busy; an unknown client is refused while pairing is closed; a paired client reconnects without a PIN. |
+| Identities | Both sides create non-exportable keys (the client's in the TPM) and pair and reconnect over QUIC with them (unit test); exporting the private key fails. |
+| Discovery | A browser finds an advertised host within a second and sees its pairing flag change; every browse and resolve call is released (unit test). The agent was found, paired through the discovered address and then listed as paired, JIT and NativeAOT. |
+| Changing streams | Switching a window to the other monitor, adding a monitor in a new window and closing one window each took effect at once on the host, as did a new bitrate ceiling. |
 
 ## Findings
 
 1. **NativeAOT publish leaves out `msquic.dll`.** `System.Net.Quic` reports `IsSupported = false` in a published AOT app until the DLL from the runtime pack sits next to it. `eng/Quic.targets` copies it after publish for any executable that imports it.
-2. **Schannel needs the private key in a key container.** Identities are created with `CertificateRequest`, exported to PKCS#12 and loaded back from the file, which works for both QUIC server and client certificates.
+2. **Schannel needs the private key in a key container.** A stored identity's key is a named, persisted CNG key; a test identity is exported to PKCS#12 and loaded back.
 3. **Windows reports ICMP port-unreachable as a reset on UDP sockets**, failing the next receive after the peer closes. `MediaSocket` turns this off with `SIO_UDP_CONNRESET`.
 4. **The first ping's offset is off by up to half its round trip.** The first round trip on a fresh connection is slow while code warms up, and it skewed every frame's latency by 79 ms until the next ping half a second later. The client pings every 20 ms for its first 16 samples, takes the offset from the fastest round trip of the last 16, and records latency only once it has 4 samples.
 5. **`Task.Delay(50)` waits about 62 ms** at the default timer resolution, so per-second rates computed from tick counts read 25% high. The session divides by measured elapsed time.
 6. **Four reference frames are too few for recovery at 280 fps.** With two frames in flight and loss noticed when the next frame completes, the last good frame was often five frames back when the request arrived, and recovery fell back to a key frame (7 key frames at 10% loss). Eight references removed them.
 7. **Treating every unrepaired frame as congestion collapsed the rate under random loss.** At 10% loss the rate fell from 100 to 5 Mbps in seven seconds without helping, since small frames with a single parity shard still lose two of three packets now and then. Only queue growth or loss above 10% cuts now.
 8. **A stream started before the client registered it lost its key frame.** The client recovered (one extra key frame and five lost frames), but the host now starts each pipeline once the client's feedback lists the new stream.
+9. **Schannel rejects a TPM key on the server side.** A QUIC handshake whose host certificate had a TPM (Platform Crypto Provider) key failed with the TLS alert `UserCanceled`; a TPM key on the client side works. The host keeps a non-exportable software key.
+10. **The DNS service structures depend on the CPU architecture**, so CsWin32 will not generate them for AnyCPU. The transport generates them for x64 (`CsWin32PlatformTarget`), whose layout ARM64 shares.
+11. **Resolving the host from the same machine gave its Tailscale address** (100.x), the first IPv4 address the responder had. Across a LAN the responder should answer with the address of the interface the query came in on; this needs checking with two machines.
 
 ## Open items
 
@@ -102,5 +152,6 @@ Loopback on one machine (RTX 5070 Ti; `DISPLAY3` 3440x1440 at 280 Hz, `DISPLAY2`
 - Pace large frames: a key frame leaves at line rate as one burst, which a switch or Wi-Fi link may drop.
 - Send tiles as they complete once a driver exposes subregion notifications (Phase 0 finding 7); frames go out whole until then.
 - Move the control listener and pairing into the service (Phase 5), and show the PIN in a host UI instead of the agent log.
-- Protect the host's private key (DPAPI or a restrictive ACL) when the installer creates the data folder (Phase 7).
-- Input and audio datagrams (Phases 3 and 4) reuse the header and key scheme with their own types.
+- Check which address discovery resolves to between two machines, and on hosts with VPN adapters.
+- Try a TPM key for the host once Schannel can use one for the server side, or when the service runs on a machine-key path that might behave differently.
+- Audio datagrams (Phase 4) reuse the header and key scheme with their own type.

@@ -1,0 +1,9 @@
+DnsServiceConstructInstance
+DnsServiceFreeInstance
+DnsServiceRegister
+DnsServiceDeRegister
+DnsServiceBrowse
+DnsServiceBrowseCancel
+DnsServiceResolve
+DnsFree
+DNS_QUERY_OPTIONS

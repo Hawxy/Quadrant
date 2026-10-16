@@ -9,7 +9,7 @@ namespace Quadrant.Transport.Media;
 /// The client's side of one session's media: one receive thread that decrypts the host's datagrams, feeds each
 /// stream's <see cref="VideoReassembler"/>, polls them for losses, and sends hello, feedback and recovery datagrams.
 /// Hello goes out every 50 ms until the first datagram arrives, then every second, which keeps the host's view of
-/// the client address (and any NAT mapping) alive.
+/// the client address (and any NAT mapping) alive. <see cref="Input"/> sends the keyboard and mouse.
 /// </summary>
 public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
 {
@@ -39,6 +39,7 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
         _host = MediaSocket.AddressOf(host, port);
         _receiveCipher = new PacketCipher(hostToClientKey);
         _sendCipher = new PacketCipher(clientToHostKey);
+        Input = new InputSender(_socket, _host, clientToHostKey);
         _thread = new Thread(ReceiveLoop) { Name = "Media receive", IsBackground = true };
     }
 
@@ -48,6 +49,8 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
         get => Volatile.Read(ref _dropRate);
         set => Volatile.Write(ref _dropRate, value);
     }
+
+    public InputSender Input { get; }
 
     public long DatagramsReceived => Volatile.Read(ref _received);
 
@@ -64,6 +67,9 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
     }
 
     public void RemoveStream(byte stream) => Volatile.Write(ref _streams[stream], null);
+
+    /// <summary>The reassembler of a stream being received, for its statistics.</summary>
+    public VideoReassembler? Reassembler(byte stream) => Volatile.Read(ref _streams[stream]);
 
     void IRecoveryRequester.RequestRecovery(byte stream, in RecoveryRequest request)
     {
@@ -95,6 +101,8 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
                 _lastPoll = now;
                 for (var i = 0; i < _streams.Length; i++)
                     Volatile.Read(ref _streams[i])?.Poll(now);
+
+                Input.Tick(now);
             }
 
             if (now - _lastFeedback >= FeedbackInterval)
@@ -174,5 +182,6 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
         _socket.Dispose();
         _receiveCipher.Dispose();
         _sendCipher.Dispose();
+        Input.Dispose();
     }
 }

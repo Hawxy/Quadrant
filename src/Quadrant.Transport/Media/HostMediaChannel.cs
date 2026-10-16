@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Runtime.CompilerServices;
 using Quadrant.Interop;
 using Quadrant.Protocol;
 
@@ -15,11 +16,14 @@ public interface IHostMediaEvents
     void OnFeedback(long intervalMicros, ReadOnlySpan<StreamFeedback> streams);
 
     void OnRecovery(byte stream, in RecoveryRequest request);
+
+    /// <summary>The body of an <see cref="PacketType.Input"/> datagram, valid during the call.</summary>
+    void OnInput(ReadOnlySpan<byte> body);
 }
 
 /// <summary>
 /// The host's side of one session's media: senders for each stream's datagrams and a receive thread for the
-/// client's hello, feedback and recovery datagrams. The receive thread also sends each stream's
+/// client's hello, feedback, recovery and input datagrams. The receive thread also sends each stream's
 /// <see cref="StreamStatus"/> every 50 ms. The client's address is learned from its first datagram that
 /// authenticates, so it also works behind address translation. Client datagrams must arrive with rising sequence
 /// numbers per type, which stops replays.
@@ -38,6 +42,7 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
     private readonly TaskCompletionSource _clientKnown = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly VideoPacketizer?[] _streams = new VideoPacketizer?[256];
     private readonly ulong[] _statusSequence = new ulong[256];
+    private readonly StrongBox<ulong>?[] _videoSequence = new StrongBox<ulong>?[256];
     private readonly long[] _lastSequence = new long[256];
     private readonly StreamFeedback[] _feedback = new StreamFeedback[256];
     private readonly byte[] _statusDatagram = new byte[MediaPacket.HeaderLength + StreamStatus.Length + MediaPacket.TagLength];
@@ -68,11 +73,13 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
 
     public void Start() => _thread.Start();
 
-    /// <summary>A packetizer for one stream; it runs on the caller's thread with its own cipher.</summary>
+    /// <summary>A packetizer for one stream; it runs on the caller's thread with its own cipher. Call from one thread at a time.</summary>
     /// <param name="frameCapacity">The largest frame expected, such as a key frame that fills the encoder's VBV.</param>
     public VideoPacketizer CreateStream(byte stream, int maxDatagram, int fecPercent, int frameCapacity)
     {
-        var packetizer = new VideoPacketizer(stream, new PacketCipher(_hostToClientKey), this, maxDatagram, fecPercent, frameCapacity);
+        // A stream id comes back after the other 255; its datagram numbers carry on, since the header is the AES-GCM nonce.
+        var packetizer = new VideoPacketizer(
+            stream, new PacketCipher(_hostToClientKey), this, maxDatagram, fecPercent, frameCapacity, _videoSequence[stream] ??= new StrongBox<ulong>());
         Volatile.Write(ref _streams[stream], packetizer);
         return packetizer;
     }
@@ -144,6 +151,9 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
                     break;
                 case PacketType.Recovery when body.Length >= RecoveryRequest.Length:
                     _events.OnRecovery(stream, RecoveryRequest.Read(body));
+                    break;
+                case PacketType.Input:
+                    _events.OnInput(body);
                     break;
             }
         }

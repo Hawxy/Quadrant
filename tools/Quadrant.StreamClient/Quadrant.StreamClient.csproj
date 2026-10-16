@@ -4,10 +4,10 @@
     <PublishAot>true</PublishAot>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Quadrant.Codec\Quadrant.Codec.csproj" />
-    <ProjectReference Include="..\..\src\Quadrant.Transport\Quadrant.Transport.csproj" />
+    <ProjectReference Include="..\..\src\Quadrant.Client.Core\Quadrant.Client.Core.csproj" />
   </ItemGroup>
   <Import Project="..\..\eng\Quic.targets" />
 </Project>
