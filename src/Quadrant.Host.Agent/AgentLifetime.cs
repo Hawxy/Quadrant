@@ -8,7 +8,6 @@ internal sealed class AgentLifetime : IDisposable
 {
     public const string Usage = "--log FILE --stop-event NAME --supervisor PID";
 
-    private readonly ManualResetEventSlim _stop = new();
     private readonly CancellationTokenSource _cancellation = new();
 
     public string? LogFile { get; set; }
@@ -17,15 +16,38 @@ internal sealed class AgentLifetime : IDisposable
 
     public int Supervisor { get; set; }
 
-    public WaitHandle StopHandle => _stop.WaitHandle;
-
-    public bool IsStopping => _stop.IsSet;
+    public bool IsStopping => _cancellation.IsCancellationRequested;
 
     /// <summary>Cancelled when the agent should stop.</summary>
     public CancellationToken Token => _cancellation.Token;
 
-    /// <summary>Takes one lifetime option and its value; false if the option is not one of them.</summary>
-    public bool TryParse(string name, string value)
+    /// <summary>
+    /// Parses "--name value" pairs: lifetime and <paramref name="encoder"/> options, then the command's own through
+    /// <paramref name="option"/>. Prints the problem and <paramref name="usage"/> when one is missing or unknown.
+    /// </summary>
+    public bool TryParse(ReadOnlySpan<string> args, EncoderOptions encoder, string usage, Func<string, string, bool> option)
+    {
+        for (var i = 0; i < args.Length; i++)
+        {
+            var name = args[i];
+            if (i + 1 >= args.Length)
+            {
+                Console.Error.WriteLine($"Missing value for {name}. {usage}");
+                return false;
+            }
+
+            var value = args[++i];
+            if (!TryParse(name, value) && !encoder.TryParse(name, value) && !option(name, value))
+            {
+                Console.Error.WriteLine($"Unknown option {name} {value}. {usage}");
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryParse(string name, string value)
     {
         switch (name)
         {
@@ -76,17 +98,9 @@ internal sealed class AgentLifetime : IDisposable
     }
 
     /// <summary>Waits up to the timeout; true when the agent should stop.</summary>
-    public bool Wait(int milliseconds) => _stop.Wait(milliseconds);
+    public bool Wait(int milliseconds) => _cancellation.Token.WaitHandle.WaitOne(milliseconds);
 
-    public void Stop()
-    {
-        _stop.Set();
-        _cancellation.Cancel();
-    }
+    public void Stop() => _cancellation.Cancel();
 
-    public void Dispose()
-    {
-        _stop.Dispose();
-        _cancellation.Dispose();
-    }
+    public void Dispose() => _cancellation.Dispose();
 }

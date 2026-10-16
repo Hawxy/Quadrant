@@ -146,8 +146,7 @@ internal static class RunCommand
             return;
 
         pipeline.Stop();
-        var total = metrics.Total.Summarize();
-        Console.WriteLine($"[{stream.Monitor.Label}] {reason}: {total.Frames} frames in {total.Seconds:F1} s, {total}");
+        Console.WriteLine($"[{stream.Monitor.Label}] {reason}: {StatusLine.Total(metrics)}");
         pipeline.Dispose();
         metrics.Dispose();
         stream.Pipeline = null;
@@ -157,33 +156,18 @@ internal static class RunCommand
 
     private static bool TryParse(ReadOnlySpan<string> args, AgentLifetime lifetime, out Options options)
     {
-        options = new Options();
+        var parsed = options = new Options();
         var inv = CultureInfo.InvariantCulture;
-        for (var i = 0; i < args.Length; i++)
+        return lifetime.TryParse(args, parsed.Encoder, Usage, (name, value) =>
         {
-            var name = args[i];
-            if (i + 1 >= args.Length)
-            {
-                Console.Error.WriteLine($"Missing value for {name}. {Usage}");
-                return false;
-            }
-
-            var value = args[++i];
-            if (lifetime.TryParse(name, value) || options.Encoder.TryParse(name, value))
-                continue;
-
             switch (name)
             {
-                case "--monitors": options.Monitors = value; break;
-                case "--mbps": options.Mbps = double.Parse(value, inv); break;
-                case "--out": options.OutputDirectory = value; break;
-                case "--seconds": options.Seconds = double.Parse(value, inv); break;
-                default:
-                    Console.Error.WriteLine($"Unknown option {name}. {Usage}");
-                    return false;
+                case "--monitors": parsed.Monitors = value; return true;
+                case "--mbps": parsed.Mbps = double.Parse(value, inv); return true;
+                case "--out": parsed.OutputDirectory = value; return true;
+                case "--seconds": parsed.Seconds = double.Parse(value, inv); return true;
+                default: return false;
             }
-        }
-
-        return true;
+        });
     }
 }

@@ -109,15 +109,7 @@ internal static class Gf256
             (Vector256.LoadUnsafe(ref dst, (nuint)i) ^ product).StoreUnsafe(ref dst, (nuint)i);
         }
 
-        for (; i <= length - Vector128<byte>.Count; i += Vector128<byte>.Count)
-        {
-            var s = Vector128.LoadUnsafe(ref src, (nuint)i);
-            var product = Ssse3.Shuffle(low128, s & Vector128.Create((byte)0x0F)) ^
-                Ssse3.Shuffle(high128, Sse2.ShiftRightLogical(s.AsUInt16(), 4).AsByte() & Vector128.Create((byte)0x0F));
-            (Vector128.LoadUnsafe(ref dst, (nuint)i) ^ product).StoreUnsafe(ref dst, (nuint)i);
-        }
-
-        return i;
+        return i + MultiplyAddSsse3(coefficient, ref Unsafe.Add(ref src, i), ref Unsafe.Add(ref dst, i), length - i);
     }
 
     private static int MultiplyAddSsse3(byte coefficient, ref byte src, ref byte dst, int length)

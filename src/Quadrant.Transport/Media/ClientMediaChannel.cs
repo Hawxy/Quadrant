@@ -14,6 +14,8 @@ namespace Quadrant.Transport.Media;
 public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
 {
     private const int ReceiveTimeoutMicros = 1000;
+    private static readonly long PollInterval = Stopwatch.Frequency / 1000;
+    private static readonly long FeedbackInterval = Stopwatch.Frequency / 20;
 
     private readonly MediaSocket _socket = new();
     private readonly SocketAddress _host;
@@ -22,11 +24,11 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
     private readonly VideoReassembler?[] _streams = new VideoReassembler?[256];
     private readonly ulong[] _sequence = new ulong[256];
     private readonly byte[] _sendBuffer = new byte[MediaPacket.HeaderLength + FeedbackPacket.HeaderLength + (256 * StreamFeedback.Length) + MediaPacket.TagLength];
-    private readonly long _feedbackInterval = Stopwatch.Frequency / 20;
     private readonly Thread _thread;
     private readonly Random _drop = new(1);
     private volatile bool _stopping;
     private long _lastFeedback;
+    private long _lastPoll;
     private long _lastHello;
     private long _received;
     private long _dropped;
@@ -79,7 +81,7 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
         while (!_stopping)
         {
             var now = Stopwatch.GetTimestamp();
-            var helloInterval = Volatile.Read(ref _received) == 0 ? Stopwatch.Frequency / 20 : Stopwatch.Frequency;
+            var helloInterval = Volatile.Read(ref _received) == 0 ? FeedbackInterval : Stopwatch.Frequency;
             if (now - _lastHello >= helloInterval)
                 SendHello(now);
 
@@ -88,10 +90,14 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
             if (length > 0)
                 Dispatch(buffer.AsSpan(0, length), now);
 
-            for (var i = 0; i < _streams.Length; i++)
-                Volatile.Read(ref _streams[i])?.Poll(now);
+            if (now - _lastPoll >= PollInterval)
+            {
+                _lastPoll = now;
+                for (var i = 0; i < _streams.Length; i++)
+                    Volatile.Read(ref _streams[i])?.Poll(now);
+            }
 
-            if (now - _lastFeedback >= _feedbackInterval)
+            if (now - _lastFeedback >= FeedbackInterval)
                 SendFeedback(now);
         }
     }
@@ -112,9 +118,6 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
         }
 
         var headerLength = type == PacketType.Video ? VideoShardHeader.PayloadOffset : MediaPacket.HeaderLength;
-        if (datagram.Length < headerLength + MediaPacket.TagLength)
-            return;
-
         var bodyLength = _receiveCipher.Open(datagram, headerLength);
         if (bodyLength < 0)
             return;
@@ -138,7 +141,7 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
         var datagram = _sendBuffer.AsSpan();
         MediaPacket.WriteHeader(datagram, PacketType.Hello, 0, _sequence[(byte)PacketType.Hello]++);
         System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(datagram[MediaPacket.HeaderLength..], WireClock.ToMicros(now));
-        _socket.Send(datagram[.._sendCipher.Seal(datagram, MediaPacket.HeaderLength, 8)], _host);
+        _socket.Send(datagram[.._sendCipher.Seal(datagram, MediaPacket.HeaderLength, sizeof(long))], _host);
     }
 
     private void SendFeedback(long now)

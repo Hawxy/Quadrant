@@ -70,7 +70,7 @@ public static class PinPairing
 
     private static int Bit(int pin, int round) => (pin >> (PinBits - 1 - round)) & 1;
 
-    internal static byte[] Commitment(byte role, int round, int bit, ReadOnlySpan<byte> nonce, string hostFingerprint, string clientFingerprint)
+    private static byte[] Commitment(byte role, int round, int bit, ReadOnlySpan<byte> nonce, string hostFingerprint, string clientFingerprint)
     {
         var message = Encoding.ASCII.GetBytes($"quadrant-pair/1|{role}|{round}|{bit}|{hostFingerprint}|{clientFingerprint}");
         return HMACSHA256.HashData(nonce, message);

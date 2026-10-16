@@ -5,11 +5,19 @@ using Quadrant.Transport.Security;
 
 namespace Quadrant.Host.Agent;
 
+internal enum PairingMode
+{
+    /// <summary>Open until the first client pairs.</summary>
+    Auto,
+    On,
+    Off,
+}
+
 internal sealed class ServeOptions
 {
     public int Port = QuicSettings.DefaultPort;
     public string DataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Quadrant", "Host");
-    public string Pairing = "auto";
+    public PairingMode Pairing = PairingMode.Auto;
     public string HostName = Environment.MachineName;
     public double MaxMbps = 100;
     public double MinMbps = 2;
@@ -43,7 +51,7 @@ internal static class ServeCommand
         var clients = new TrustStore(Path.Combine(options.DataDirectory, "clients.txt"));
         var pairing = new PairingWindow();
         pairing.PinChanged += pin => Console.WriteLine(pin is null ? "Pairing is closed." : $"Pairing PIN: {pin}");
-        if (options.Pairing == "on" || (options.Pairing == "auto" && clients.Peers.Count == 0))
+        if (options.Pairing == PairingMode.On || (options.Pairing == PairingMode.Auto && clients.Peers.Count == 0))
             pairing.Open();
 
         using var media = new MediaSocket(options.Port + 1);
@@ -67,7 +75,7 @@ internal static class ServeCommand
             await using (connection)
             {
                 Console.WriteLine($"{connection.ClientName} connected from {connection.RemoteEndPoint}{(connection.Paired ? " and paired" : "")}.");
-                if (connection.Paired && options.Pairing != "on")
+                if (connection.Paired && options.Pairing != PairingMode.On)
                     pairing.Close();
 
                 using var busy = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
@@ -100,35 +108,20 @@ internal static class ServeCommand
 
     private static bool TryParse(ReadOnlySpan<string> args, AgentLifetime lifetime, out ServeOptions options)
     {
-        options = new ServeOptions();
+        var parsed = options = new ServeOptions();
         var inv = CultureInfo.InvariantCulture;
-        for (var i = 0; i < args.Length; i++)
+        return lifetime.TryParse(args, parsed.Encoder, Usage, (name, value) =>
         {
-            var name = args[i];
-            if (i + 1 >= args.Length)
-            {
-                Console.Error.WriteLine($"Missing value for {name}. {Usage}");
-                return false;
-            }
-
-            var value = args[++i];
-            if (lifetime.TryParse(name, value) || options.Encoder.TryParse(name, value))
-                continue;
-
             switch (name)
             {
-                case "--port": options.Port = int.Parse(value, inv); break;
-                case "--data": options.DataDirectory = value; break;
-                case "--name": options.HostName = value; break;
-                case "--max-mbps": options.MaxMbps = double.Parse(value, inv); break;
-                case "--min-mbps": options.MinMbps = double.Parse(value, inv); break;
-                case "--pairing" when value is "auto" or "on" or "off": options.Pairing = value; break;
-                default:
-                    Console.Error.WriteLine($"Unknown option {name} {value}. {Usage}");
-                    return false;
+                case "--port": parsed.Port = int.Parse(value, inv); return true;
+                case "--data": parsed.DataDirectory = value; return true;
+                case "--name": parsed.HostName = value; return true;
+                case "--max-mbps": parsed.MaxMbps = double.Parse(value, inv); return true;
+                case "--min-mbps": parsed.MinMbps = double.Parse(value, inv); return true;
+                case "--pairing" when Enum.TryParse<PairingMode>(value, ignoreCase: true, out var mode) && Enum.IsDefined(mode): parsed.Pairing = mode; return true;
+                default: return false;
             }
-        }
-
-        return true;
+        });
     }
 }

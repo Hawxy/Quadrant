@@ -67,7 +67,7 @@ public class ProtocolTests
         await Assert.That(sequence).IsEqualTo(0x0102030405060708UL);
         await Assert.That(VideoShardHeader.Read(datagram.AsSpan(MediaPacket.HeaderLength))).IsEqualTo(shard);
 
-        var info = new FrameInfo(41, 1_000_000, 1_004_000, IsKeyFrame: false);
+        var info = new FrameInfo(41, 1_000_000, 1_004_000);
         info.Write(datagram);
         await Assert.That(FrameInfo.Read(datagram)).IsEqualTo(info);
     }

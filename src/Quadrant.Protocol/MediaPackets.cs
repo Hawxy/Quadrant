@@ -72,8 +72,6 @@ public readonly record struct VideoShardHeader(long Frame, int PayloadLength, us
     /// <summary>Common header plus this one: where the shard bytes start in a datagram.</summary>
     public const int PayloadOffset = MediaPacket.HeaderLength + Length;
 
-    public bool IsParity => Shard >= DataShards;
-
     public void Write(Span<byte> destination)
     {
         BinaryPrimitives.WriteInt64LittleEndian(destination, Frame);
@@ -100,24 +98,23 @@ public readonly record struct VideoShardHeader(long Frame, int PayloadLength, us
 /// <param name="ReferenceFrame">The frame this one predicts from, or -1 for a key frame.</param>
 /// <param name="PresentMicros">When the desktop image was presented on the host.</param>
 /// <param name="OutputMicros">When the host finished encoding the frame and started sending it.</param>
-public readonly record struct FrameInfo(long ReferenceFrame, long PresentMicros, long OutputMicros, bool IsKeyFrame)
+public readonly record struct FrameInfo(long ReferenceFrame, long PresentMicros, long OutputMicros)
 {
-    public const int Length = 32;
+    public const int Length = 24;
+
+    public bool IsKeyFrame => ReferenceFrame < 0;
 
     public void Write(Span<byte> destination)
     {
         BinaryPrimitives.WriteInt64LittleEndian(destination, ReferenceFrame);
         BinaryPrimitives.WriteInt64LittleEndian(destination[8..], PresentMicros);
         BinaryPrimitives.WriteInt64LittleEndian(destination[16..], OutputMicros);
-        BinaryPrimitives.WriteUInt32LittleEndian(destination[24..], IsKeyFrame ? 1u : 0u);
-        BinaryPrimitives.WriteUInt32LittleEndian(destination[28..], 0);
     }
 
     public static FrameInfo Read(ReadOnlySpan<byte> source) => new(
         BinaryPrimitives.ReadInt64LittleEndian(source),
         BinaryPrimitives.ReadInt64LittleEndian(source[8..]),
-        BinaryPrimitives.ReadInt64LittleEndian(source[16..]),
-        (BinaryPrimitives.ReadUInt32LittleEndian(source[24..]) & 1) != 0);
+        BinaryPrimitives.ReadInt64LittleEndian(source[16..]));
 }
 
 /// <summary>Body of a <see cref="PacketType.StreamStatus"/> datagram.</summary>

@@ -3,7 +3,7 @@ using System.Net.Sockets;
 
 namespace Quadrant.Transport.Media;
 
-/// <summary>Sends one datagram; implemented by the media socket and by test harnesses.</summary>
+/// <summary>Sends one datagram; implemented by the host media channel and by test harnesses.</summary>
 public interface IDatagramSender
 {
     void Send(ReadOnlySpan<byte> datagram);
@@ -66,27 +66,4 @@ public sealed class MediaSocket : IDisposable
     }
 
     public void Dispose() => _socket.Dispose();
-}
-
-/// <summary>Sends through a <see cref="MediaSocket"/> to a destination that can change while sending (the client's media address).</summary>
-public sealed class SocketDatagramSender(MediaSocket socket) : IDatagramSender
-{
-    private SocketAddress? _destination;
-
-    public SocketAddress? Destination
-    {
-        get => Volatile.Read(ref _destination);
-        set => Volatile.Write(ref _destination, value);
-    }
-
-    /// <summary>Datagrams dropped because no destination was known yet.</summary>
-    public long Unaddressed { get; private set; }
-
-    public void Send(ReadOnlySpan<byte> datagram)
-    {
-        if (Destination is { } destination)
-            socket.Send(datagram, destination);
-        else
-            Unaddressed++;
-    }
 }

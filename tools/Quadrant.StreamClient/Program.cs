@@ -109,7 +109,7 @@ internal static class Program
         var chosen = new List<string>();
         foreach (var monitor in list.Monitors)
         {
-            var selected = options.Monitors == "all" || options.Monitors.Split(',').Contains(monitor.Id);
+            var selected = options.Monitors == "all" || options.Monitors.Split(',', StringSplitOptions.TrimEntries).Contains(monitor.Id);
             if (selected)
                 chosen.Add(monitor.Id);
 
@@ -123,7 +123,7 @@ internal static class Program
 
         var clock = new ClockSync();
         var streams = new Dictionary<byte, ReceivedStream>();
-        var pinger = PingAsync(control, stop.Token);
+        var pinger = ClockSync.PingAsync(control, stop.Token);
         var printer = PrintAsync(streams, media, clock, stop.Token);
         var exitCode = 0;
         try
@@ -151,8 +151,7 @@ internal static class Program
                         break;
                     case ErrorMessage error:
                         Console.WriteLine($"The host closed the session: {error.Message}");
-                        exitCode = 2;
-                        return exitCode;
+                        return 2;
                 }
             }
         }
@@ -186,22 +185,6 @@ internal static class Program
         }
 
         return exitCode;
-    }
-
-    /// <summary>Pings quickly until the clock is synced, then twice a second.</summary>
-    private static async Task PingAsync(ControlChannel control, CancellationToken cancellationToken)
-    {
-        try
-        {
-            for (var sent = 0; !cancellationToken.IsCancellationRequested; sent++)
-            {
-                await control.SendAsync(new Ping(WireClock.Now), cancellationToken);
-                await Task.Delay(sent < ClockSync.Window ? 20 : 500, cancellationToken);
-            }
-        }
-        catch (Exception e) when (e is OperationCanceledException or QuicException or ObjectDisposedException)
-        {
-        }
     }
 
     private static async Task PrintAsync(Dictionary<byte, ReceivedStream> streams, ClientMediaChannel media, ClockSync clock, CancellationToken cancellationToken)

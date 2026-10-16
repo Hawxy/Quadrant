@@ -15,7 +15,7 @@ public sealed class ReedSolomon
     private readonly int[] _missing = new int[MaxShards];
     private readonly int[] _parityRows = new int[MaxShards];
 
-    public static byte Coefficient(int parityShard, int dataShard, int dataShards) =>
+    private static byte Coefficient(int parityShard, int dataShard, int dataShards) =>
         Gf256.Inverse((byte)((dataShards + parityShard) ^ dataShard));
 
     public static void Encode(ReadOnlySpan<byte> data, int dataShards, Span<byte> parity, int parityShards, int shardSize) =>
@@ -24,12 +24,12 @@ public sealed class ReedSolomon
     internal static void Encode(ReadOnlySpan<byte> data, int dataShards, Span<byte> parity, int parityShards, int shardSize, bool vectorized)
     {
         Validate(dataShards, parityShards);
-        for (var j = 0; j < parityShards; j++)
+        parity[..(parityShards * shardSize)].Clear();
+        for (var i = 0; i < dataShards; i++)
         {
-            var row = parity.Slice(j * shardSize, shardSize);
-            row.Clear();
-            for (var i = 0; i < dataShards; i++)
-                Gf256.MultiplyAdd(Coefficient(j, i, dataShards), data.Slice(i * shardSize, shardSize), row, vectorized);
+            var shard = data.Slice(i * shardSize, shardSize);
+            for (var j = 0; j < parityShards; j++)
+                Gf256.MultiplyAdd(Coefficient(j, i, dataShards), shard, parity.Slice(j * shardSize, shardSize), vectorized);
         }
     }
 

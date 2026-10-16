@@ -151,7 +151,7 @@ public class VideoTransportTests
         public void Send(long frame, long reference, byte[] temporalUnit)
         {
             Clock += Ticks(4);
-            _packetizer.Send(frame, new FrameInfo(reference, WireClock.ToMicros(Clock), WireClock.ToMicros(Clock), reference < 0), temporalUnit);
+            _packetizer.Send(frame, new FrameInfo(reference, WireClock.ToMicros(Clock), WireClock.ToMicros(Clock)), temporalUnit);
         }
 
         void IDatagramSender.Send(ReadOnlySpan<byte> datagram)
@@ -169,7 +169,7 @@ public class VideoTransportTests
 
         public void Dispose()
         {
-            _sendCipher.Dispose();
+            _packetizer.Dispose();
             _receiveCipher.Dispose();
         }
     }

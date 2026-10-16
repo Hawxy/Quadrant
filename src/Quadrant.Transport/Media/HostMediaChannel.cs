@@ -11,6 +11,7 @@ public interface IHostMediaEvents
     /// <summary>The client's media address became known or changed.</summary>
     void OnClientAddress(SocketAddress address);
 
+    /// <summary>The client's feedback; a stream it lists is ready to receive.</summary>
     void OnFeedback(long intervalMicros, ReadOnlySpan<StreamFeedback> streams);
 
     void OnRecovery(byte stream, in RecoveryRequest request);
@@ -18,13 +19,15 @@ public interface IHostMediaEvents
 
 /// <summary>
 /// The host's side of one session's media: senders for each stream's datagrams and a receive thread for the
-/// client's hello, feedback and recovery datagrams. The client's address is learned from its first datagram that
+/// client's hello, feedback and recovery datagrams. The receive thread also sends each stream's
+/// <see cref="StreamStatus"/> every 50 ms. The client's address is learned from its first datagram that
 /// authenticates, so it also works behind address translation. Client datagrams must arrive with rising sequence
 /// numbers per type, which stops replays.
 /// </summary>
 public sealed class HostMediaChannel : IDisposable, IDatagramSender
 {
-    private const int ReceiveTimeoutMicros = 100_000;
+    private const int ReceiveTimeoutMicros = 10_000;
+    private static readonly long StatusInterval = Stopwatch.Frequency / 20;
 
     private readonly MediaSocket _socket;
     private readonly byte[] _hostToClientKey;
@@ -32,12 +35,15 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
     private readonly PacketCipher _statusCipher;
     private readonly IHostMediaEvents _events;
     private readonly Thread _thread;
+    private readonly TaskCompletionSource _clientKnown = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly VideoPacketizer?[] _streams = new VideoPacketizer?[256];
     private readonly ulong[] _statusSequence = new ulong[256];
     private readonly long[] _lastSequence = new long[256];
     private readonly StreamFeedback[] _feedback = new StreamFeedback[256];
     private readonly byte[] _statusDatagram = new byte[MediaPacket.HeaderLength + StreamStatus.Length + MediaPacket.TagLength];
     private SocketAddress? _client;
     private long _lastClientPacket;
+    private long _lastStatus;
     private volatile bool _stopping;
 
     /// <param name="socket">The host's media socket; it outlives the channel.</param>
@@ -54,6 +60,9 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
 
     public SocketAddress? ClientAddress => Volatile.Read(ref _client);
 
+    /// <summary>Completes when the client's first datagram authenticates.</summary>
+    public Task ClientKnown => _clientKnown.Task;
+
     /// <summary><see cref="Stopwatch"/> time of the client's latest authentic datagram, or 0.</summary>
     public long LastClientPacket => Volatile.Read(ref _lastClientPacket);
 
@@ -61,11 +70,15 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
 
     /// <summary>A packetizer for one stream; it runs on the caller's thread with its own cipher.</summary>
     /// <param name="frameCapacity">The largest frame expected, such as a key frame that fills the encoder's VBV.</param>
-    public VideoPacketizer CreateStream(byte stream, int maxDatagram, int fecPercent, int frameCapacity, out PacketCipher cipher)
+    public VideoPacketizer CreateStream(byte stream, int maxDatagram, int fecPercent, int frameCapacity)
     {
-        cipher = new PacketCipher(_hostToClientKey);
-        return new VideoPacketizer(stream, cipher, this, maxDatagram, fecPercent, frameCapacity);
+        var packetizer = new VideoPacketizer(stream, new PacketCipher(_hostToClientKey), this, maxDatagram, fecPercent, frameCapacity);
+        Volatile.Write(ref _streams[stream], packetizer);
+        return packetizer;
     }
+
+    /// <summary>Stops sending a stream's status; dispose its packetizer afterwards.</summary>
+    public void RemoveStream(byte stream) => Volatile.Write(ref _streams[stream], null);
 
     /// <summary>Sends to the client's address once known; any thread.</summary>
     public void Send(ReadOnlySpan<byte> datagram)
@@ -74,8 +87,7 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
             _socket.Send(datagram, client);
     }
 
-    /// <summary>Tells the client the newest frame sent on a stream. Call from one thread.</summary>
-    public void SendStatus(byte stream, long newestFrame)
+    private void SendStatus(byte stream, long newestFrame)
     {
         var datagram = _statusDatagram.AsSpan();
         MediaPacket.WriteHeader(datagram, PacketType.StreamStatus, stream, _statusSequence[stream]++);
@@ -91,6 +103,17 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
         while (!_stopping)
         {
             var length = _socket.Receive(buffer, from, ReceiveTimeoutMicros);
+            var now = Stopwatch.GetTimestamp();
+            if (now - _lastStatus >= StatusInterval)
+            {
+                _lastStatus = now;
+                for (var i = 0; i < _streams.Length; i++)
+                {
+                    if (Volatile.Read(ref _streams[i]) is { } packetizer)
+                        SendStatus((byte)i, packetizer.NewestFrame);
+                }
+            }
+
             if (length == 0 || !MediaPacket.TryReadHeader(buffer.AsSpan(0, length), out var type, out var stream, out var sequence))
                 continue;
 
@@ -100,13 +123,14 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
                 continue;
 
             _lastSequence[(byte)type] = (long)sequence;
-            Volatile.Write(ref _lastClientPacket, Stopwatch.GetTimestamp());
+            Volatile.Write(ref _lastClientPacket, now);
             if (!from.Equals(_client))
             {
                 var address = new SocketAddress(from.Family, from.Size);
                 from.Buffer.CopyTo(address.Buffer);
                 Volatile.Write(ref _client, address);
                 _events.OnClientAddress(address);
+                _clientKnown.TrySetResult();
             }
 
             var body = datagram.Slice(MediaPacket.HeaderLength, bodyLength);

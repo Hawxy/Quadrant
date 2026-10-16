@@ -25,6 +25,16 @@ public static class QuicSettings
         options.HandshakeTimeout = HandshakeTimeout;
     }
 
+    /// <summary>Closes the control stream, if any, then the connection.</summary>
+    public static async ValueTask CloseAsync(QuicConnection connection, ControlChannel? control)
+    {
+        if (control is not null)
+            await control.DisposeAsync().ConfigureAwait(false);
+
+        await connection.CloseAsync(0).ConfigureAwait(false);
+        await connection.DisposeAsync().ConfigureAwait(false);
+    }
+
     public static void EnsureSupported()
     {
         if (!QuicListener.IsSupported)

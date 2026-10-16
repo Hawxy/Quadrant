@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using Quadrant.Protocol;
 using Quadrant.Transport.Fec;
 
@@ -8,7 +9,7 @@ namespace Quadrant.Transport.Media;
 /// <param name="FirstPacketTimestamp">Local <see cref="Stopwatch"/> time the frame's first datagram arrived.</param>
 /// <param name="CompleteTimestamp">Local time the frame became complete.</param>
 /// <param name="Repaired">True when FEC rebuilt at least one data shard.</param>
-public readonly record struct ReceivedFrame(byte Stream, long Index, FrameInfo Info, long FirstPacketTimestamp, long CompleteTimestamp, int Packets, bool Repaired);
+public readonly record struct ReceivedFrame(long Index, FrameInfo Info, long FirstPacketTimestamp, long CompleteTimestamp, int Packets, bool Repaired);
 
 /// <summary>Receives a stream's frames whose reference chain is intact, in order, on the receive thread.</summary>
 public interface IVideoFrameSink
@@ -27,8 +28,8 @@ public interface IRecoveryRequester
 /// buffer; a block missing data shards is repaired once any <c>k</c> of its shards arrived. Frames are delivered in
 /// order, and only when their reference chain is intact: a key frame, or a frame whose reference was delivered.
 /// A frame is lost when a later frame completes first (the host sends frames in order), or when the host has reported
-/// sending it and no datagram has arrived for <see cref="LossTimeout"/>. A loss asks the host, at most once per
-/// <see cref="RecoveryRetry"/>, to predict from the newest good frame, until a good frame arrives. Single-threaded;
+/// sending it and no datagram has arrived for 10 ms. A loss asks the host, at most once per 40 ms, to predict from
+/// the newest good frame, until a good frame arrives. Single-threaded;
 /// does not allocate once its buffers have grown to the largest frame.
 /// </summary>
 public sealed class VideoReassembler
@@ -36,6 +37,8 @@ public sealed class VideoReassembler
     private const int SlotCount = 32;
     private const int GoodHistory = 256;
     private static readonly long BaselineWindow = Stopwatch.Frequency * 5;
+    private static readonly long LossTimeout = Stopwatch.Frequency / 100;
+    private static readonly long RecoveryRetry = Stopwatch.Frequency / 25;
 
     private readonly byte _stream;
     private readonly IVideoFrameSink _sink;
@@ -43,8 +46,6 @@ public sealed class VideoReassembler
     private readonly ReedSolomon _fec = new();
     private readonly FrameSlot[] _slots = new FrameSlot[SlotCount];
     private readonly long[] _good = new long[GoodHistory];
-    private readonly long _lossTimeout;
-    private readonly long _recoveryRetry;
     private long _nextFrame;
     private long _newestSent = -1;
     private long _lastGood = -1;
@@ -57,31 +58,19 @@ public sealed class VideoReassembler
     private long _minDelayPrevious = long.MaxValue;
     private long _baselineStart;
     private Counters _total;
-    private Counters _interval;
+    private Counters _atFeedback;
+    private long _maxQueueDelayMicros;
 
-    public VideoReassembler(byte stream, IVideoFrameSink sink, IRecoveryRequester recovery, TimeSpan? lossTimeout = null, TimeSpan? recoveryRetry = null)
+    public VideoReassembler(byte stream, IVideoFrameSink sink, IRecoveryRequester recovery)
     {
         _stream = stream;
         _sink = sink;
         _recovery = recovery;
-        LossTimeout = lossTimeout ?? TimeSpan.FromMilliseconds(10);
-        RecoveryRetry = recoveryRetry ?? TimeSpan.FromMilliseconds(40);
-        _lossTimeout = (long)(LossTimeout.TotalSeconds * Stopwatch.Frequency);
-        _recoveryRetry = (long)(RecoveryRetry.TotalSeconds * Stopwatch.Frequency);
         for (var i = 0; i < SlotCount; i++)
             _slots[i] = new FrameSlot();
 
         Array.Fill(_good, -1);
     }
-
-    public byte Stream => _stream;
-
-    public TimeSpan LossTimeout { get; }
-
-    public TimeSpan RecoveryRetry { get; }
-
-    /// <summary>The newest frame delivered to the sink, or -1.</summary>
-    public long LastGoodFrame => Volatile.Read(ref _lastGood);
 
     /// <summary>Totals since the stream started; safe to read from any thread.</summary>
     public Counters Total
@@ -97,9 +86,7 @@ public sealed class VideoReassembler
     {
         CountSequence(sequence);
         _total.Packets++;
-        _interval.Packets++;
         _total.Bytes += datagramLength;
-        _interval.Bytes += datagramLength;
         _lastPacket = timestamp;
 
         var frame = header.Frame;
@@ -157,29 +144,31 @@ public sealed class VideoReassembler
     /// <summary>Declares stalled frames lost and repeats an unanswered recovery request; call every millisecond or so.</summary>
     public void Poll(long timestamp)
     {
-        if (_newestSent >= _nextFrame && timestamp - _lastPacket >= _lossTimeout)
+        if (_newestSent >= _nextFrame && timestamp - _lastPacket >= LossTimeout)
         {
             Advance(_newestSent + 1, timestamp);
             DeliverReady(timestamp);
         }
 
-        if (_recoveryPending && timestamp - _lastRequest >= _recoveryRetry)
+        if (_recoveryPending && timestamp - _lastRequest >= RecoveryRetry)
             SendRecovery(timestamp);
     }
 
     /// <summary>This feedback interval's statistics; starts the next interval.</summary>
     public StreamFeedback TakeFeedback()
     {
+        var last = _atFeedback;
         var feedback = new StreamFeedback(
             _stream,
-            (uint)_interval.Packets,
-            (uint)_interval.PacketsLost,
-            (uint)_interval.FramesCompleted,
-            (uint)_interval.FramesRepaired,
-            (uint)_interval.FramesLost,
-            (int)Math.Min(_interval.MaxQueueDelayMicros, int.MaxValue),
-            (uint)Math.Min(_interval.Bytes, uint.MaxValue));
-        _interval = default;
+            (uint)(_total.Packets - last.Packets),
+            (uint)Math.Max(0, _total.PacketsLost - last.PacketsLost),
+            (uint)(_total.FramesCompleted - last.FramesCompleted),
+            (uint)(_total.FramesRepaired - last.FramesRepaired),
+            (uint)(_total.FramesLost - last.FramesLost),
+            (int)Math.Min(_maxQueueDelayMicros, int.MaxValue),
+            (uint)Math.Min(_total.Bytes - last.Bytes, uint.MaxValue));
+        _atFeedback = _total;
+        _maxQueueDelayMicros = 0;
         return feedback;
     }
 
@@ -241,14 +230,10 @@ public sealed class VideoReassembler
         }
 
         _good[frame % GoodHistory] = frame;
-        Volatile.Write(ref _lastGood, frame);
+        _lastGood = frame;
         _total.FramesCompleted++;
-        _interval.FramesCompleted++;
         if (slot.Repaired)
-        {
             _total.FramesRepaired++;
-            _interval.FramesRepaired++;
-        }
 
         if (_recoveryPending)
         {
@@ -257,7 +242,7 @@ public sealed class VideoReassembler
         }
 
         RecordDelay(WireClock.ToMicros(slot.FirstPacketTimestamp) - info.OutputMicros, timestamp);
-        _sink.OnFrame(new ReceivedFrame(_stream, frame, info, slot.FirstPacketTimestamp, slot.CompleteTimestamp, slot.Packets, slot.Repaired), slot.Data.AsSpan(FrameInfo.Length, slot.PayloadLength - FrameInfo.Length));
+        _sink.OnFrame(new ReceivedFrame(frame, info, slot.FirstPacketTimestamp, slot.CompleteTimestamp, slot.Packets, slot.Repaired), slot.Data.AsSpan(FrameInfo.Length, slot.PayloadLength - FrameInfo.Length));
     }
 
     private void Lose(long frame, long timestamp)
@@ -268,7 +253,6 @@ public sealed class VideoReassembler
             slot.Frame = -1;
 
         _total.FramesLost++;
-        _interval.FramesLost++;
         RequestRecovery(frame, timestamp);
     }
 
@@ -277,14 +261,13 @@ public sealed class VideoReassembler
         _newestLost = Math.Max(_newestLost, frame);
         var wasPending = _recoveryPending;
         _recoveryPending = true;
-        if (!wasPending || timestamp - _lastRequest >= _recoveryRetry)
+        if (!wasPending || timestamp - _lastRequest >= RecoveryRetry)
             SendRecovery(timestamp);
     }
 
     private void SendRecovery(long timestamp)
     {
         _lastRequest = timestamp;
-        _total.RecoveryRequests++;
         _recovery.RequestRecovery(_stream, new RecoveryRequest(_newestLost, _lastGood));
     }
 
@@ -303,7 +286,7 @@ public sealed class VideoReassembler
 
         _minDelayCurrent = Math.Min(_minDelayCurrent, delayMicros);
         var queue = delayMicros - Math.Min(_minDelayCurrent, _minDelayPrevious);
-        _interval.MaxQueueDelayMicros = Math.Max(_interval.MaxQueueDelayMicros, queue);
+        _maxQueueDelayMicros = Math.Max(_maxQueueDelayMicros, queue);
     }
 
     private void CountSequence(ulong sequence)
@@ -312,10 +295,7 @@ public sealed class VideoReassembler
         if (s > _highestSequence)
         {
             if (_highestSequence >= 0)
-            {
                 _total.PacketsLost += s - _highestSequence - 1;
-                _interval.PacketsLost += s - _highestSequence - 1;
-            }
 
             _highestSequence = s;
         }
@@ -323,8 +303,6 @@ public sealed class VideoReassembler
         {
             // A late datagram was counted as lost when the sequence skipped it.
             _total.PacketsLost--;
-            if (_interval.PacketsLost > 0)
-                _interval.PacketsLost--;
         }
     }
 
@@ -338,9 +316,7 @@ public sealed class VideoReassembler
         long FramesRepaired,
         long FramesLost,
         long FramesDiscarded,
-        long RecoveryRequests,
-        long Recoveries,
-        long MaxQueueDelayMicros);
+        long Recoveries);
 
     private sealed class FrameSlot
     {
@@ -368,7 +344,7 @@ public sealed class VideoReassembler
                 return false;
 
             if (Data.Length < shards * shardSize)
-                Data = new byte[shards * shardSize];
+                Data = new byte[BitOperations.RoundUpToPowerOf2((uint)(shards * shardSize))];
 
             Frame = frame;
             PayloadLength = payloadLength;
@@ -434,7 +410,7 @@ public sealed class VideoReassembler
             DataCount = 0;
             Array.Clear(Received);
             if (Parity.Length < parityShards * shardSize)
-                Parity = new byte[parityShards * shardSize];
+                Parity = new byte[BitOperations.RoundUpToPowerOf2((uint)(parityShards * shardSize))];
         }
     }
 }

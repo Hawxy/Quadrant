@@ -36,14 +36,14 @@ Every datagram starts with a 12-byte header: type, stream, version, a reserved b
 | Type | Direction | Body |
 |---|---|---|
 | `Video` (1) | host → client | 20-byte shard header (frame, payload length, block's first shard, shard index, data and parity counts), then one shard |
-| `StreamStatus` (2) | host → client | newest frame sent, every ~50 ms per stream |
+| `StreamStatus` (2) | host → client | newest frame sent, every ~50 ms per stream (from the host's media receive thread) |
 | `Hello` (16) | client → host | client time; every 50 ms until media arrives, then every second |
 | `Feedback` (17) | client → host | per stream every 50 ms: packets received and lost, frames completed, repaired and lost, queue delay, bytes |
 | `Recovery` (18) | client → host | the newest lost frame and the last good frame |
 
 The host learns the client's media address from its first datagram that authenticates, so the client needs no open inbound port and simple NAT works. Client datagrams must have rising sequence numbers per type, which stops replays.
 
-A frame's payload is a 32-byte `FrameInfo` (reference frame, present and output times on the host clock, key flag) followed by the temporal unit. The payload is cut into the fewest shards that fit the datagram size (1400 bytes by default), each the same length, so padding is under one byte per shard. Shards are grouped into Reed-Solomon blocks of at most 255 shards, parity included. Each block gets parity equal to its FEC percentage, rounded up, and at least one shard. The packetizer sends each block's data shards, then its parity.
+A frame's payload is a 24-byte `FrameInfo` (reference frame, or -1 for a key frame, then present and output times on the host clock) followed by the temporal unit. The payload is cut into the fewest shards that fit the datagram size (1400 bytes by default), each the same length, so padding is under one byte per shard. Shards are grouped into Reed-Solomon blocks of at most 255 shards, parity included. Each block gets parity equal to its FEC percentage, rounded up, and at least one shard. The packetizer sends each block's data shards, then its parity.
 
 ## Loss handling
 

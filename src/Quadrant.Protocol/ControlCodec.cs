@@ -22,8 +22,6 @@ public sealed class ControlWriter
 
     public void WriteUInt32(uint value) => BinaryPrimitives.WriteUInt32LittleEndian(Take(4), value);
 
-    public void WriteInt32(int value) => BinaryPrimitives.WriteInt32LittleEndian(Take(4), value);
-
     public void WriteInt64(long value) => BinaryPrimitives.WriteInt64LittleEndian(Take(8), value);
 
     public void WriteBytes(ReadOnlySpan<byte> value)
@@ -65,8 +63,6 @@ public ref struct ControlReader(ReadOnlySpan<byte> source)
     public ushort ReadUInt16() => BinaryPrimitives.ReadUInt16LittleEndian(Take(2));
 
     public uint ReadUInt32() => BinaryPrimitives.ReadUInt32LittleEndian(Take(4));
-
-    public int ReadInt32() => BinaryPrimitives.ReadInt32LittleEndian(Take(4));
 
     public long ReadInt64() => BinaryPrimitives.ReadInt64LittleEndian(Take(8));
 

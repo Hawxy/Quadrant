@@ -61,6 +61,13 @@ internal sealed class AllocationTracker
 
 internal static class StatusLine
 {
+    /// <summary>A stream's totals for its final line.</summary>
+    public static string Total(StreamMonitor metrics)
+    {
+        var total = metrics.Total.Summarize();
+        return $"{total.Frames} frames in {total.Seconds:F1} s, {total}";
+    }
+
     /// <summary>The once-a-second line for a stream: its latest summary, or why there is none.</summary>
     public static string Format(StreamPipeline pipeline, in StreamMonitor.Published latest, AllocationTracker allocations)
     {

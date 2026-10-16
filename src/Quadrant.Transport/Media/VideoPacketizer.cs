@@ -9,7 +9,7 @@ namespace Quadrant.Transport.Media;
 /// datagrams and pads less than one byte per shard. Runs on the stream's output thread and does not allocate once its
 /// buffers have grown to the largest frame.
 /// </summary>
-public sealed class VideoPacketizer
+public sealed class VideoPacketizer : IDisposable
 {
     private readonly byte _stream;
     private readonly PacketCipher _cipher;
@@ -21,9 +21,9 @@ public sealed class VideoPacketizer
     private ulong _sequence;
     private int _fecPercent;
     private long _newestFrame = -1;
-    private long _packets;
     private long _bytes;
 
+    /// <param name="cipher">Seals this stream's datagrams; the packetizer owns it.</param>
     /// <param name="maxDatagram">Largest UDP payload to send.</param>
     /// <param name="frameCapacity">Frame size the payload buffer starts at; a larger frame grows it once.</param>
     public VideoPacketizer(byte stream, PacketCipher cipher, IDatagramSender sender, int maxDatagram, int fecPercent, int frameCapacity = 256 * 1024)
@@ -50,8 +50,6 @@ public sealed class VideoPacketizer
 
     /// <summary>The newest frame sent, or -1.</summary>
     public long NewestFrame => Volatile.Read(ref _newestFrame);
-
-    public long PacketsSent => Volatile.Read(ref _packets);
 
     public long BytesSent => Volatile.Read(ref _bytes);
 
@@ -95,11 +93,11 @@ public sealed class VideoPacketizer
     }
 
     /// <summary>Parity shards for a block of <paramref name="dataShards"/>: the percentage rounded up, at least one.</summary>
-    public static int ParityShards(int dataShards, int fecPercent) =>
+    private static int ParityShards(int dataShards, int fecPercent) =>
         fecPercent <= 0 ? 0 : Math.Max(1, ((dataShards * fecPercent) + 99) / 100);
 
     /// <summary>The fewest blocks that keep every block, parity included, within <see cref="ReedSolomon.MaxShards"/>.</summary>
-    public static int BlockCount(int shards, int fecPercent)
+    private static int BlockCount(int shards, int fecPercent)
     {
         for (var blocks = 1; ; blocks++)
         {
@@ -114,10 +112,10 @@ public sealed class VideoPacketizer
         var datagram = _datagram.AsSpan();
         MediaPacket.WriteHeader(datagram, PacketType.Video, _stream, _sequence++);
         header.Write(datagram[MediaPacket.HeaderLength..]);
-        shard.CopyTo(datagram[VideoShardHeader.PayloadOffset..]);
-        var length = _cipher.Seal(datagram, VideoShardHeader.PayloadOffset, shard.Length);
+        var length = _cipher.Seal(datagram, VideoShardHeader.PayloadOffset, shard);
         _sender.Send(datagram[..length]);
-        Volatile.Write(ref _packets, _packets + 1);
         Volatile.Write(ref _bytes, _bytes + length);
     }
+
+    public void Dispose() => _cipher.Dispose();
 }

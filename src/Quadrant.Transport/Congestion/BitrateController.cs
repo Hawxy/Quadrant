@@ -39,7 +39,7 @@ public sealed class BitrateController
     }
 
     /// <summary>Queue growth above this, over two feedback intervals in a row, counts as congestion.</summary>
-    public long QueueThresholdMicros { get; init; } = 10_000;
+    public const long QueueThresholdMicros = 10_000;
 
     public long TargetBps { get; private set; }
 

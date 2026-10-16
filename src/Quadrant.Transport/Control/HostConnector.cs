@@ -22,12 +22,7 @@ public sealed class ClientConnection(QuicConnection connection, ControlChannel c
 
     public IPEndPoint RemoteEndPoint => connection.RemoteEndPoint;
 
-    public async ValueTask DisposeAsync()
-    {
-        await Control.DisposeAsync().ConfigureAwait(false);
-        await connection.CloseAsync(0).ConfigureAwait(false);
-        await connection.DisposeAsync().ConfigureAwait(false);
-    }
+    public ValueTask DisposeAsync() => QuicSettings.CloseAsync(connection, Control);
 }
 
 /// <summary>
@@ -95,34 +90,24 @@ public static class HostConnector
         }
         catch
         {
-            if (control is not null)
-                await control.DisposeAsync().ConfigureAwait(false);
-
-            await connection.CloseAsync(0).ConfigureAwait(false);
-            await connection.DisposeAsync().ConfigureAwait(false);
+            await QuicSettings.CloseAsync(connection, control).ConfigureAwait(false);
             throw;
         }
     }
 
     private static async Task<IPEndPoint> ResolveAsync(string host, CancellationToken cancellationToken)
     {
+        if (IPEndPoint.TryParse(host, out var parsed))
+            return parsed.Port == 0 ? new IPEndPoint(parsed.Address, QuicSettings.DefaultPort) : parsed;
+
         var port = QuicSettings.DefaultPort;
         var name = host;
-        if (IPAddress.TryParse(host, out var literal))
-            return new IPEndPoint(literal, port);
-
-        if (IPEndPoint.TryParse(host, out var parsed) && parsed.Port != 0)
-            return parsed;
-
         var colon = host.LastIndexOf(':');
         if (colon > 0 && int.TryParse(host.AsSpan(colon + 1), out var explicitPort))
         {
             name = host[..colon];
             port = explicitPort;
         }
-
-        if (IPAddress.TryParse(name, out var address))
-            return new IPEndPoint(address, port);
 
         var addresses = await Dns.GetHostAddressesAsync(name, cancellationToken).ConfigureAwait(false);
         foreach (var candidate in addresses)

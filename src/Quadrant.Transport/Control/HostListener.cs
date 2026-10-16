@@ -79,12 +79,7 @@ public sealed class HostConnection(QuicConnection connection, ControlChannel con
 
     public IPEndPoint RemoteEndPoint => connection.RemoteEndPoint;
 
-    public async ValueTask DisposeAsync()
-    {
-        await Control.DisposeAsync().ConfigureAwait(false);
-        await connection.CloseAsync(0).ConfigureAwait(false);
-        await connection.DisposeAsync().ConfigureAwait(false);
-    }
+    public ValueTask DisposeAsync() => QuicSettings.CloseAsync(connection, Control);
 }
 
 /// <summary>
@@ -205,13 +200,9 @@ public sealed class HostListener : IAsyncDisposable
             var reason = e is OperationCanceledException ? "The handshake timed out." : e.Message;
             Rejected?.Invoke(connection.RemoteEndPoint, reason);
             if (control is not null)
-            {
                 await control.SendErrorAsync(reason).ConfigureAwait(false);
-                await control.DisposeAsync().ConfigureAwait(false);
-            }
 
-            await connection.CloseAsync(0).ConfigureAwait(false);
-            await connection.DisposeAsync().ConfigureAwait(false);
+            await QuicSettings.CloseAsync(connection, control).ConfigureAwait(false);
         }
     }
 

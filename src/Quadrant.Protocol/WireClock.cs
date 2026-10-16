@@ -13,10 +13,4 @@ public static class WireClock
         var frequency = Stopwatch.Frequency;
         return (timestamp / frequency * 1_000_000) + (timestamp % frequency * 1_000_000 / frequency);
     }
-
-    public static long FromMicros(long micros)
-    {
-        var frequency = Stopwatch.Frequency;
-        return (micros / 1_000_000 * frequency) + (micros % 1_000_000 * frequency / 1_000_000);
-    }
 }

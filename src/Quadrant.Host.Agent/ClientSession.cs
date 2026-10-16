@@ -17,10 +17,9 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan MediaTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ClientSilence = TimeSpan.FromSeconds(5);
-    private const int StatusIntervalMilliseconds = 50;
+    private static readonly TimeSpan AcknowledgeTimeout = TimeSpan.FromSeconds(1);
 
     private readonly SessionStream?[] _streams = new SessionStream?[256];
-    private readonly List<AgentMonitor> _selected = [];
     private HostMediaChannel? _channel;
     private BitrateController? _controller;
     private int _maxDatagram;
@@ -43,15 +42,16 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
             using var startTimeout = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
             startTimeout.CancelAfter(StartTimeout);
             var start = await control.ReceiveAsync<StartStreams>(startTimeout.Token);
+            var selected = new List<AgentMonitor>();
             foreach (var id in start.MonitorIds)
             {
                 if (monitors.Find(m => m.Id == id) is not { } monitor)
                     throw new ControlProtocolException($"The host has no monitor {id}.");
 
-                _selected.Add(monitor);
+                selected.Add(monitor);
             }
 
-            if (_selected.Count == 0)
+            if (selected.Count == 0)
                 throw new ControlProtocolException("Choose at least one monitor to stream.");
 
             var maxBps = (long)(options.MaxMbps * 1_000_000);
@@ -66,12 +66,16 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
             _channel = new HostMediaChannel(media, hostToClient, clientToHost, this);
             _channel.Start();
             await control.SendAsync(new SessionStarted((ushort)media.Port, hostToClient, clientToHost), session.Token);
-            if (!await WaitForMediaAsync(session.Token))
+            if (!await Within(_channel.ClientKnown, MediaTimeout, session.Token))
                 throw new ControlProtocolException($"No media datagrams arrived from the client within {MediaTimeout.TotalSeconds:F0} s; check that the host's firewall allows UDP port {media.Port}.");
 
-            Console.WriteLine($"Session with {Who}: {_selected.Count} stream(s), up to {maxBps / 1e6:F0} Mbps, FEC {start.FecPercent}%, datagrams of {_maxDatagram} bytes.");
-            foreach (var monitor in _selected)
-                await StartStreamAsync(monitor, session.Token);
+            Console.WriteLine($"Session with {Who}: {selected.Count} stream(s), up to {maxBps / 1e6:F0} Mbps, FEC {start.FecPercent}%, datagrams of {_maxDatagram} bytes.");
+            var streams = new List<SessionStream>(selected.Count);
+            foreach (var monitor in selected)
+                streams.Add(await OfferStreamAsync(monitor, session.Token));
+
+            foreach (var stream in streams)
+                await StartWhenAcknowledgedAsync(stream, session.Token);
 
             var controlLoop = ControlLoopAsync(session.Token);
             var superviseLoop = SuperviseAsync(session.Token);
@@ -84,7 +88,7 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
             Console.WriteLine($"Session with {Who} failed: {e.Message}");
             await control.SendErrorAsync(e.Message);
         }
-        catch (Exception e) when (e is OperationCanceledException or QuicException or EndOfStreamException or IOException)
+        catch (Exception e) when (e is SessionEndedException or OperationCanceledException or QuicException or EndOfStreamException or IOException)
         {
             Console.WriteLine(lifetime.IsStopping ? $"Ending the session with {Who}: the agent is stopping." : $"Session with {Who} ended: {Describe(e)}");
             if (lifetime.IsStopping)
@@ -102,16 +106,21 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         }
     }
 
-    private async Task<bool> WaitForMediaAsync(CancellationToken cancellationToken)
+    private static async Task<bool> Within(Task task, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        var deadline = Stopwatch.GetTimestamp() + (long)(MediaTimeout.TotalSeconds * Stopwatch.Frequency);
-        while (_channel!.ClientAddress is null && Stopwatch.GetTimestamp() < deadline)
-            await Task.Delay(10, cancellationToken);
-
-        return _channel.ClientAddress is not null;
+        try
+        {
+            await task.WaitAsync(timeout, cancellationToken);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
     }
 
-    private async Task StartStreamAsync(AgentMonitor monitor, CancellationToken cancellationToken)
+    /// <summary>Creates a stream's pipeline and tells the client about it; the pipeline starts in <see cref="StartWhenAcknowledgedAsync"/>.</summary>
+    private async Task<SessionStream> OfferStreamAsync(AgentMonitor monitor, CancellationToken cancellationToken)
     {
         if (_nextStreamId > byte.MaxValue)
             throw new ControlProtocolException("The session ran out of stream ids.");
@@ -122,7 +131,7 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
 
         // A key frame can fill the VBV at the session's full rate.
         var largestFrame = _controller.TargetBps / 8.0 / Math.Max(monitor.Output.RefreshRate, 30) * settings.VbvFrames;
-        var packetizer = _channel!.CreateStream(id, _maxDatagram, _controller.FecPercent, (int)Math.Clamp(largestFrame, 256 * 1024, 8 * 1024 * 1024), out var cipher);
+        var packetizer = _channel!.CreateStream(id, _maxDatagram, _controller.FecPercent, (int)Math.Clamp(largestFrame, 256 * 1024, 8 * 1024 * 1024));
         var metrics = new StreamMonitor();
         StreamPipeline pipeline;
         try
@@ -131,35 +140,37 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         }
         catch
         {
+            _channel.RemoveStream(id);
+            packetizer.Dispose();
             metrics.Dispose();
-            cipher.Dispose();
             throw;
         }
 
-        var stream = new SessionStream(id, monitor, pipeline, metrics, packetizer, cipher, PixelRate(monitor, pipeline.FrameRate));
+        var stream = new SessionStream(id, monitor, pipeline, metrics, packetizer, PixelRate(monitor, pipeline.FrameRate));
         Volatile.Write(ref _streams[id], stream);
         ApplyBitrate();
         await connection.Control.SendAsync(
             new StreamStarted(id, monitor.Id, pipeline.Width, pipeline.Height, pipeline.FrameRate, (uint)(pipeline.RefreshRate * 1000), (uint)(ShareOf(stream.PixelRate) / 1000)), cancellationToken);
         Console.WriteLine($"[{stream.Label}] {pipeline.Width}x{pipeline.Height} at {pipeline.RefreshRate:F2} Hz, {ShareOf(stream.PixelRate) / 1e6:F1} Mbps at {pipeline.FrameRate} fps");
+        return stream;
+    }
 
-        // The client lists a stream in its feedback once it can receive it; starting earlier would lose the key frame.
-        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
-        while (!stream.Acknowledged && Stopwatch.GetTimestamp() < deadline)
-            await Task.Delay(5, cancellationToken);
-
-        pipeline.Start();
+    /// <summary>The client lists a stream in its feedback once it can receive it; starting earlier would lose the key frame.</summary>
+    private static async Task StartWhenAcknowledgedAsync(SessionStream stream, CancellationToken cancellationToken)
+    {
+        await Within(stream.Acknowledged, AcknowledgeTimeout, cancellationToken);
+        stream.Pipeline.Start();
     }
 
     private void EndStream(SessionStream stream, string reason)
     {
         Volatile.Write(ref _streams[stream.Id], null);
+        _channel!.RemoveStream(stream.Id);
         stream.Pipeline.Stop();
-        var total = stream.Metrics.Total.Summarize();
-        Console.WriteLine($"[{stream.Label}] {reason}: {total.Frames} frames in {total.Seconds:F1} s, {total}, {stream.Recoveries} recoveries");
+        Console.WriteLine($"[{stream.Label}] {reason}: {StatusLine.Total(stream.Metrics)}, {stream.Recoveries} recoveries");
         stream.Pipeline.Dispose();
         stream.Metrics.Dispose();
-        stream.Cipher.Dispose();
+        stream.Packetizer.Dispose();
         ApplyBitrate();
     }
 
@@ -174,31 +185,20 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
                     await connection.Control.SendAsync(new Pong(ping.ClientMicros, WireClock.Now), cancellationToken);
                     break;
                 case ErrorMessage error:
-                    throw new EndOfStreamException(error.Message);
+                    throw new SessionEndedException(error.Message);
             }
         }
     }
 
-    /// <summary>Sends stream status, prints a line per stream each second, restarts streams after mode changes, and watches for a silent client.</summary>
+    /// <summary>Prints a line per stream each second, restarts streams after mode changes, and watches for a silent client.</summary>
     private async Task SuperviseAsync(CancellationToken cancellationToken)
     {
-        var lastLines = Stopwatch.GetTimestamp();
-        while (true)
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        while (await timer.WaitForNextTickAsync(cancellationToken))
         {
-            await Task.Delay(StatusIntervalMilliseconds, cancellationToken);
-            for (var i = 0; i < _streams.Length; i++)
-            {
-                if (Volatile.Read(ref _streams[i]) is { } stream)
-                    _channel!.SendStatus(stream.Id, stream.Packetizer.NewestFrame);
-            }
-
             if (Stopwatch.GetElapsedTime(_channel!.LastClientPacket) > ClientSilence)
-                throw new EndOfStreamException($"nothing arrived from the client for {ClientSilence.TotalSeconds:F0} s.");
+                throw new SessionEndedException($"nothing arrived from the client for {ClientSilence.TotalSeconds:F0} s.");
 
-            if (Stopwatch.GetElapsedTime(lastLines) < TimeSpan.FromSeconds(1))
-                continue;
-
-            lastLines = Stopwatch.GetTimestamp();
             for (var i = 0; i < _streams.Length; i++)
             {
                 if (Volatile.Read(ref _streams[i]) is not { } stream)
@@ -212,7 +212,7 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
                     EndStream(stream, modeChanged ? "Restarting after a mode change; until then" : reason);
                     await connection.Control.SendAsync(new StreamEnded(stream.Id, reason), cancellationToken);
                     if (modeChanged)
-                        await StartStreamAsync(stream.Monitor, cancellationToken);
+                        await StartWhenAcknowledgedAsync(await OfferStreamAsync(stream.Monitor, cancellationToken), cancellationToken);
 
                     continue;
                 }
@@ -250,12 +250,13 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         if (_controller is not { } controller)
             return;
 
+        var totalPixelRate = TotalPixelRate();
         for (var i = 0; i < _streams.Length; i++)
         {
             if (Volatile.Read(ref _streams[i]) is not { } stream)
                 continue;
 
-            stream.Pipeline.SetBitrate(ShareOf(stream.PixelRate));
+            stream.Pipeline.SetBitrate(BitrateController.Share(controller.TargetBps, stream.PixelRate, totalPixelRate));
             stream.Packetizer.FecPercent = controller.FecPercent;
         }
     }
@@ -276,13 +277,16 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
 
     private static string Describe(Exception e) => e switch
     {
-        EndOfStreamException { Message: var m } when m.Length > 0 && !m.StartsWith("Unable to read", StringComparison.Ordinal) => m,
-        QuicException quic => quic.Message,
+        SessionEndedException or QuicException => e.Message,
         _ => "the client disconnected.",
     };
 
-    private sealed class SessionStream(byte id, AgentMonitor monitor, StreamPipeline pipeline, StreamMonitor metrics, VideoPacketizer packetizer, PacketCipher cipher, double pixelRate)
+    /// <summary>The client said why it left, or went silent.</summary>
+    private sealed class SessionEndedException(string message) : Exception(message);
+
+    private sealed class SessionStream(byte id, AgentMonitor monitor, StreamPipeline pipeline, StreamMonitor metrics, VideoPacketizer packetizer, double pixelRate)
     {
+        private readonly TaskCompletionSource _acknowledged = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Lock _lock = new();
         private long _bytesAtLastLine;
         private long _lastLine = Stopwatch.GetTimestamp();
@@ -297,7 +301,6 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         public StreamPipeline Pipeline { get; } = pipeline;
         public StreamMonitor Metrics { get; } = metrics;
         public VideoPacketizer Packetizer { get; } = packetizer;
-        public PacketCipher Cipher { get; } = cipher;
         public double PixelRate { get; } = pixelRate;
         public AllocationTracker Allocations { get; } = new();
         public string Label => $"#{Id} {Monitor.Label}";
@@ -307,14 +310,12 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
 
         public int Recoveries;
 
-        private volatile bool _acknowledged;
-
-        /// <summary>True once the client's feedback lists this stream.</summary>
-        public bool Acknowledged => _acknowledged;
+        /// <summary>Completes once the client's feedback lists this stream.</summary>
+        public Task Acknowledged => _acknowledged.Task;
 
         public void Record(in StreamFeedback feedback)
         {
-            _acknowledged = true;
+            _acknowledged.TrySetResult();
             lock (_lock)
             {
                 _packetsLost += feedback.PacketsLost;
@@ -334,12 +335,14 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
             var recoveries = Volatile.Read(ref Recoveries);
             var newRecoveries = recoveries - _recoveriesAtLastLine;
             _recoveriesAtLastLine = recoveries;
+            long packetsLost, framesRepaired, framesLost, maxQueue;
             lock (_lock)
             {
-                var line = $"sent {sentMbps:F1} Mbps (target {controller.TargetBps / 1e6:F1}), FEC {controller.FecPercent}%, client lost {_packetsLost} pkt, repaired {_framesRepaired}, lost {_framesLost} frames, {newRecoveries} recoveries, queue {_maxQueue / 1000.0:F1} ms";
+                (packetsLost, framesRepaired, framesLost, maxQueue) = (_packetsLost, _framesRepaired, _framesLost, _maxQueue);
                 _packetsLost = _framesRepaired = _framesLost = _maxQueue = 0;
-                return line;
             }
+
+            return $"sent {sentMbps:F1} Mbps (target {controller.TargetBps / 1e6:F1}), FEC {controller.FecPercent}%, client lost {packetsLost} pkt, repaired {framesRepaired}, lost {framesLost} frames, {newRecoveries} recoveries, queue {maxQueue / 1000.0:F1} ms";
         }
     }
 }

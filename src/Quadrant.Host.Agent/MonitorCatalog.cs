@@ -34,8 +34,6 @@ internal sealed class MonitorCatalog : IDisposable
     private readonly List<GpuAdapter> _adapters = GpuAdapter.EnumerateHardware();
     private readonly Dictionary<int, IComObject<ID3D12Device>> _devices = [];
 
-    public IReadOnlyList<GpuAdapter> Adapters => _adapters;
-
     /// <summary>Lists the monitors attached right now.</summary>
     public List<AgentMonitor> Monitors()
     {

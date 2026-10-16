@@ -8,7 +8,7 @@ internal sealed class NetworkSink(VideoPacketizer packetizer, StreamMonitor metr
 {
     public void OnFrame(in StreamFrame frame, ReadOnlySpan<byte> temporalUnit)
     {
-        var info = new FrameInfo(frame.ReferenceFrame, WireClock.ToMicros(frame.PresentTimestamp), WireClock.ToMicros(frame.OutputTimestamp), frame.IsKeyFrame);
+        var info = new FrameInfo(frame.ReferenceFrame, WireClock.ToMicros(frame.PresentTimestamp), WireClock.ToMicros(frame.OutputTimestamp));
         packetizer.Send(frame.Index, info, temporalUnit);
         metrics.OnFrame(frame, temporalUnit);
     }

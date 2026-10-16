@@ -36,13 +36,13 @@ public sealed class StreamPipeline : IDisposable
     private volatile bool _stopping;
     private volatile bool _captureDone;
     private volatile bool _keyFrameRequested;
-    private long _pendingRecovery;
+    private long _pendingRecovery = -1;
     private long _pendingBitrate;
     private long _submitted;
     private long _captureAllocated;
     private int _state;
     private string? _stopReason;
-    private uint _acquireTimeout;
+    private readonly uint _acquireTimeout;
 
     /// <param name="device">A D3D12 device on <paramref name="adapter"/>, shared by every stream on that adapter.</param>
     /// <param name="output">Output index on the adapter (see <see cref="DisplayOutputs"/>).</param>
@@ -157,7 +157,7 @@ public sealed class StreamPipeline : IDisposable
         if (lastGoodFrame < 0)
             RequestKeyFrame();
         else
-            Interlocked.Exchange(ref _pendingRecovery, lastGoodFrame + 1);
+            Interlocked.Exchange(ref _pendingRecovery, lastGoodFrame);
     }
 
     /// <summary>Changes the CBR target from the next captured frame.</summary>
@@ -180,7 +180,7 @@ public sealed class StreamPipeline : IDisposable
                         break;
                     }
 
-                    if (index == 0 || !(_keyFrameRequested || Volatile.Read(ref _pendingRecovery) != 0))
+                    if (index == 0 || !(_keyFrameRequested || Volatile.Read(ref _pendingRecovery) >= 0))
                         continue;
 
                     if (!WaitForFreeSlot())
@@ -227,9 +227,9 @@ public sealed class StreamPipeline : IDisposable
         if (bitrate > 0)
             _encoder.SetBitrate(bitrate);
 
-        var recover = Interlocked.Exchange(ref _pendingRecovery, 0);
-        if (recover > 0)
-            _encoder.RecoverFrom(recover - 1);
+        var recover = Interlocked.Exchange(ref _pendingRecovery, -1);
+        if (recover >= 0)
+            _encoder.RecoverFrom(recover);
 
         var keyFrame = index == 0 || _keyFrameRequested;
         _keyFrameRequested = false;
