@@ -18,10 +18,10 @@ public sealed record StreamSettings
     public double VbvFrames { get; init; } = 16;
 
     /// <summary>
-    /// Recent frames kept as references (2..8). A recovery can predict from any of them; an older last good frame
+    /// Recent frames kept as references (2..7). A recovery can predict from any of them; an older last good frame
     /// costs a key frame. At high frame rates a loss report arrives several frames after the last good one.
     /// </summary>
-    public int ReferenceFrames { get; init; } = 8;
+    public int ReferenceFrames { get; init; } = 7;
 
     /// <summary>The stream stops by itself after this many frames; 0 runs until <see cref="StreamPipeline.Stop"/>.</summary>
     public long MaxFrames { get; init; }

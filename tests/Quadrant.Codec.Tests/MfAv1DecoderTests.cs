@@ -33,6 +33,68 @@ public class MfAv1DecoderTests
     }
 
     [Test]
+    [Arguments(4)]
+    [Arguments(7)]
+    public async Task A_recovery_from_an_older_frame_decodes_after_a_loss(int referenceFrames)
+    {
+        using var gpu = TestGpu.Open();
+        using var encoder = gpu.CreateEncoder(depth: 1, referenceFrames);
+        using var device = D3D11Device.Create(gpu.Adapter);
+        using var decoder = CreateDecoder(device);
+
+        // Frames 20 and 21 never reach the decoder; frame 22 predicts from frame 19, the last one it decoded.
+        // The decoder can return a picture one call late, so each picture is checked against the frame its time names.
+        var worstError = 0.0;
+        var lastTime = -1L;
+        for (var i = 0; i < TestGpu.FrameCount; i++)
+        {
+            if (i == 22)
+                await Assert.That(encoder.RecoverFrom(19)).IsTrue();
+
+            var frame = encoder.Encode(gpu.Inputs[i], forceKeyFrame: i == 0);
+            if (i == 22)
+                await Assert.That(frame.ReferenceFrame).IsEqualTo(19);
+
+            if (i is 20 or 21 || !decoder.Decode(encoder.EncodedData, i, out var picture) || picture.Time == lastTime)
+                continue;
+
+            lastTime = picture.Time;
+            worstError = Math.Max(worstError, MeanLumaError(device.Object, picture, (int)picture.Time));
+        }
+
+        await Assert.That(lastTime).IsGreaterThan(TestGpu.FrameCount - 4);
+        await Assert.That(worstError).IsLessThan(4.0);
+    }
+
+    [Test]
+    [Arguments("0,1")]
+    [Arguments("0,10")]
+    [Arguments("0,10,11,12")]
+    public async Task Inter_frames_after_any_key_frame_decode(string keyFrames)
+    {
+        var keys = keyFrames.Split(',').Select(int.Parse).ToHashSet();
+        using var gpu = TestGpu.Open();
+        using var encoder = gpu.CreateEncoder(depth: 1);
+        using var device = D3D11Device.Create(gpu.Adapter);
+        using var decoder = CreateDecoder(device);
+
+        var worstError = 0.0;
+        var lastTime = -1L;
+        for (var i = 0; i < TestGpu.FrameCount; i++)
+        {
+            encoder.Encode(gpu.Inputs[i], forceKeyFrame: keys.Contains(i));
+            if (!decoder.Decode(encoder.EncodedData, i, out var picture) || picture.Time == lastTime)
+                continue;
+
+            lastTime = picture.Time;
+            worstError = Math.Max(worstError, MeanLumaError(device.Object, picture, (int)picture.Time));
+        }
+
+        await Assert.That(lastTime).IsGreaterThan(TestGpu.FrameCount - 4);
+        await Assert.That(worstError).IsLessThan(4.0);
+    }
+
+    [Test]
     public async Task Steady_state_decoding_does_not_allocate()
     {
         using var gpu = TestGpu.Open();

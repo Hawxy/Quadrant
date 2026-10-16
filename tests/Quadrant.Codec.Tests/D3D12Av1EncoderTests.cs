@@ -14,11 +14,14 @@ public class D3D12Av1EncoderTests
     private const int FrameCount = TestGpu.FrameCount;
 
     [Test]
-    public async Task Pipelined_encoding_writes_the_same_stream_as_synchronous_encoding()
+    [Arguments(3, 1)]
+    [Arguments(3, 2)]
+    [Arguments(4, 1)]
+    public async Task Pipelined_encoding_writes_the_same_stream_as_synchronous_encoding(int depth, int keyFrames)
     {
         using var gpu = TestGpu.Open();
-        var synchronous = gpu.EncodeAll(depth: 1, pipelined: false);
-        var pipelined = gpu.EncodeAll(depth: 3, pipelined: true);
+        var synchronous = gpu.EncodeAll(depth: 1, pipelined: false, keyFrames);
+        var pipelined = gpu.EncodeAll(depth, pipelined: true, keyFrames);
 
         await Assert.That(pipelined.Count).IsEqualTo(FrameCount);
         for (var i = 0; i < FrameCount; i++)

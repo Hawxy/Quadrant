@@ -90,7 +90,16 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
             var streams = new List<SessionStream>(selected.Count);
             foreach (var monitor in selected)
             {
-                var stream = CreateStream(monitor, leaving: null);
+                SessionStream stream;
+                try
+                {
+                    stream = CreateStream(monitor, leaving: null);
+                }
+                catch (NotSupportedException e)
+                {
+                    throw new ControlProtocolException($"The host cannot stream monitor {monitor.Id}: {e.Message}");
+                }
+
                 await AnnounceAsync(stream, replaces: -1, session.Token);
                 streams.Add(stream);
             }

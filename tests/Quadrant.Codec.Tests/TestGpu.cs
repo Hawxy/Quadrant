@@ -64,16 +64,17 @@ internal sealed class TestGpu : IDisposable
         return gpu;
     }
 
-    public D3D12Av1Encoder CreateEncoder(int depth) => new(_device.Object, new Av1EncoderOptions
+    public D3D12Av1Encoder CreateEncoder(int depth, int referenceFrames = 4) => new(_device.Object, new Av1EncoderOptions
     {
         Width = Width,
         Height = Height,
         BitrateBps = 8_000_000,
         PipelineDepth = depth,
+        ReferenceFrames = referenceFrames,
     });
 
-    /// <summary>Encodes every input, either one at a time or keeping the pipeline full.</summary>
-    public List<byte[]> EncodeAll(int depth, bool pipelined)
+    /// <summary>Encodes every input, either one at a time or keeping the pipeline full; the first frames are key frames.</summary>
+    public List<byte[]> EncodeAll(int depth, bool pipelined, int keyFrames = 1)
     {
         using var encoder = CreateEncoder(depth);
         var output = new List<byte[]>();
@@ -81,7 +82,7 @@ internal sealed class TestGpu : IDisposable
         {
             if (!pipelined)
             {
-                encoder.Encode(Inputs[i], forceKeyFrame: i == 0);
+                encoder.Encode(Inputs[i], forceKeyFrame: i < keyFrames);
                 output.Add(encoder.EncodedData.ToArray());
                 continue;
             }
@@ -92,7 +93,7 @@ internal sealed class TestGpu : IDisposable
                 output.Add(encoder.EncodedData.ToArray());
             }
 
-            encoder.Submit(Inputs[i], forceKeyFrame: i == 0);
+            encoder.Submit(Inputs[i], forceKeyFrame: i < keyFrames);
         }
 
         while (encoder.FramesInFlight > 0)
