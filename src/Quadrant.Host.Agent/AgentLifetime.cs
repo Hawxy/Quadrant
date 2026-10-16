@@ -1,14 +1,18 @@
+using Quadrant.Transport.Hosting;
+
 namespace Quadrant.Host.Agent;
 
 /// <summary>
-/// What ends an agent run: Ctrl+C, the service's named stop event, or the service process exiting. Also sends
-/// output to a log file when the service starts the agent without a console.
+/// What ends an agent run: Ctrl+C, the service's named stop event, the agent's own stop event (which the app on
+/// this PC signals), or the service process exiting. The agent's own pair event asks it to open pairing. Also sends
+/// output to a log file when the agent runs without a console.
 /// </summary>
 internal sealed class AgentLifetime : IDisposable
 {
     public const string Usage = "--log FILE --stop-event NAME --supervisor PID";
 
     private readonly CancellationTokenSource _cancellation = new();
+    private readonly List<EventWaitHandle> _events = [];
 
     public string? LogFile { get; set; }
 
@@ -17,6 +21,9 @@ internal sealed class AgentLifetime : IDisposable
     public int Supervisor { get; set; }
 
     public bool IsStopping => _cancellation.IsCancellationRequested;
+
+    /// <summary>The app on this PC asked for pairing to open; raised on a background thread.</summary>
+    public event Action? PairRequested;
 
     /// <summary>Cancelled when the agent should stop.</summary>
     public CancellationToken Token => _cancellation.Token;
@@ -74,16 +81,23 @@ internal sealed class AgentLifetime : IDisposable
             Stop();
         };
 
-        // The service stops the agent by signalling a named event; if the service itself dies, the agent stops too.
+        // The service stops the agent by signalling its own named event, the app on this PC by signalling the agent's.
+        var pair = new EventWaitHandle(false, EventResetMode.AutoReset, LocalHost.PairEventName(Environment.ProcessId));
+        _events.Add(pair);
+        _events.Add(new EventWaitHandle(false, EventResetMode.ManualReset, LocalHost.StopEventName(Environment.ProcessId)));
         if (StopEvent is not null)
+            _events.Add(EventWaitHandle.OpenExisting(StopEvent));
+
+        var handles = _events.ToArray<WaitHandle>();
+        new Thread(() =>
         {
-            var stopEvent = EventWaitHandle.OpenExisting(StopEvent);
-            new Thread(() =>
-            {
-                stopEvent.WaitOne();
-                Stop();
-            }) { IsBackground = true, Name = "Stop event" }.Start();
-        }
+            while (WaitHandle.WaitAny(handles) == 0)
+                PairRequested?.Invoke();
+
+            Stop();
+        }) { IsBackground = true, Name = "Control events" }.Start();
+
+        // If the service itself dies, the agent stops too.
 
         if (Supervisor != 0)
         {
@@ -102,5 +116,10 @@ internal sealed class AgentLifetime : IDisposable
 
     public void Stop() => _cancellation.Cancel();
 
-    public void Dispose() => _cancellation.Dispose();
+    public void Dispose()
+    {
+        _cancellation.Dispose();
+        foreach (var handle in _events)
+            handle.Dispose();
+    }
 }

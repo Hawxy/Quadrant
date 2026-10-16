@@ -28,6 +28,12 @@ internal sealed class ClientSettings
 
     public List<RecentHost> Hosts { get; set; } = [];
 
+    /// <summary>This PC hosts: the shell starts the agent whenever it opens and finds the agent stopped.</summary>
+    public bool Hosting { get; set; }
+
+    /// <summary>The host agent to start, when it is not in the Host folder next to the app.</summary>
+    public string? AgentPath { get; set; }
+
     private static string FilePath => Path.Combine(RemoteSessionOptions.DefaultDataDirectory, "settings.json");
 
     public static ClientSettings Load()

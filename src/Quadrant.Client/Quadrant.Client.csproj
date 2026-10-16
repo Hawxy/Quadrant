@@ -13,6 +13,18 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" />
     <ProjectReference Include="..\Quadrant.Client.Core\Quadrant.Client.Core.csproj" />
+    <ProjectReference Include="..\Quadrant.Host.Agent\Quadrant.Host.Agent.csproj" ReferenceOutputAssembly="false" OutputItemType="HostAgentOutput" />
   </ItemGroup>
+
+  <!-- The shell starts the host agent from a Host folder of its own, so the two apps' files never mix. -->
+  <Target Name="CopyHostAgent" AfterTargets="Build">
+    <PropertyGroup>
+      <_HostAgentDirectory>@(HostAgentOutput->'%(RootDir)%(Directory)')</_HostAgentDirectory>
+    </PropertyGroup>
+    <ItemGroup>
+      <_HostAgentFiles Include="$(_HostAgentDirectory)**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_HostAgentFiles)" DestinationFiles="@(_HostAgentFiles->'$(OutDir)Host\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
   <Import Project="..\..\eng\Quic.targets" />
 </Project>

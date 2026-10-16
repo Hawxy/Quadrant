@@ -82,11 +82,4 @@ public class IdentityTests
         await Assert.That(security.AreAccessRulesProtected).IsTrue();
         await Assert.That(security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Count).IsEqualTo(3);
     }
-
-    private sealed class TemporaryDirectory : IDisposable
-    {
-        public string Path { get; } = Directory.CreateTempSubdirectory("quadrant-").FullName;
-
-        public void Dispose() => Directory.Delete(Path, recursive: true);
-    }
 }

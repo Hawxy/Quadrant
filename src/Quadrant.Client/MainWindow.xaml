@@ -56,7 +56,7 @@
                 <TextBlock Grid.Row="4" Margin="0,8,0,0" Style="{StaticResource BodyStrongTextBlockStyle}" Text="Recent hosts" />
                 <ListView x:Name="HostsList" Grid.Row="5" SelectionMode="Single" IsItemClickEnabled="False" DoubleTapped="OnHostDoubleTapped" SelectionChanged="OnHostSelectionChanged" />
                 <TextBlock x:Name="NoHosts" Grid.Row="5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
-                           Text="Hosts you connect to appear here. To set up a host, run the Quadrant host service (or Quadrant.Host.Agent serve) on it; the first connection asks for the PIN it shows." />
+                           Text="Hosts you connect to appear here. To set up a host, open Quadrant on it and turn on Let other PCs connect to this one; the first connection asks for the PIN it shows." />
                 <StackPanel Grid.Row="6" Orientation="Horizontal" Spacing="8">
                     <Button x:Name="ConnectRecentButton" Content="Connect" IsEnabled="False" Click="OnConnectRecentClick" />
                     <Button x:Name="ForgetButton" Content="Forget" IsEnabled="False" Click="OnForgetClick" />
@@ -71,6 +71,14 @@
                         <TextBlock x:Name="SessionTitle" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
                         <TextBlock x:Name="SessionStats" FontFamily="Consolas" TextWrapping="Wrap" />
                         <Button x:Name="DisconnectButton" Content="Disconnect" Click="OnDisconnectClick" />
+                    </StackPanel>
+
+                    <StackPanel Spacing="8">
+                        <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="This PC" />
+                        <ToggleSwitch x:Name="HostingSwitch" Header="Let other PCs connect to this one" Toggled="OnHostingToggled" />
+                        <TextBlock x:Name="HostState" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="HostAddresses" FontFamily="Consolas" Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsTextSelectionEnabled="True" />
+                        <Button x:Name="PairButton" Content="Allow a new PC to pair" Visibility="Collapsed" Click="OnPairClick" />
                     </StackPanel>
 
                     <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="Settings" />

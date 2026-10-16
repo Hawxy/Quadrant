@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography.X509Certificates;
 using Quadrant.Transport.Control;
 using Quadrant.Transport.Discovery;
+using Quadrant.Transport.Hosting;
 using Quadrant.Transport.Media;
 using Quadrant.Transport.Security;
 
@@ -47,13 +48,13 @@ internal sealed class ServeOptions
         }
     }
 
-    private static string DefaultDataDirectory => Path.Combine(
-        Environment.GetFolderPath(IsSystem ? Environment.SpecialFolder.CommonApplicationData : Environment.SpecialFolder.LocalApplicationData), "Quadrant", "Host");
+    private static string DefaultDataDirectory => IsSystem ? LocalHost.MachineDataDirectory : LocalHost.UserDataDirectory;
 }
 
 /// <summary>
 /// Waits for clients on QUIC and streams to one at a time. The host's identity and its paired clients live in the
-/// data directory. Pairing is open (with a PIN printed here) when asked for, or until the first client pairs.
+/// data directory, with a status file for the app on this PC (see <see cref="LocalHost"/>). Pairing is open (with a
+/// PIN printed here) when asked for, until the first client pairs, or after the app asks.
 /// </summary>
 internal static class ServeCommand
 {
@@ -86,10 +87,59 @@ internal static class ServeCommand
         using var media = new MediaSocket(options.Port + 1);
         await using var listener = await HostListener.StartAsync(new HostListenerOptions(identity, clients, options.HostName, pairing) { Port = options.Port });
         listener.Rejected += (endPoint, reason) => Console.WriteLine($"Turned away {endPoint}: {reason}");
-        Console.WriteLine($"Host '{options.HostName}' listening on UDP {listener.LocalEndPoint.Port} (control) and {media.Port} (media).");
-        using var advertiser = options.Discovery ? Advertise(options.HostName, identity.Fingerprint, (ushort)listener.LocalEndPoint.Port, pairing) : null;
+        var port = listener.LocalEndPoint.Port;
+        Console.WriteLine($"Host '{options.HostName}' listening on UDP {port} (control) and {media.Port} (media).");
+        foreach (var (address, adapter) in LocalHost.Addresses())
+            Console.WriteLine($"  Reachable at {address}{(port == QuicSettings.DefaultPort ? "" : $":{port}")} ({adapter})");
+
+        using var advertiser = options.Discovery ? Advertise(options.HostName, identity.Fingerprint, (ushort)port, pairing) : null;
         Console.WriteLine($"Host certificate {Identity.Display(identity.Fingerprint)} (key in {identity.KeyProvider}); {clients.Peers.Count} paired client(s).");
 
+        string? client = null;
+        var statusLock = new Lock();
+        void Publish()
+        {
+            lock (statusLock)
+            {
+                try
+                {
+                    LocalHost.WriteStatus(options.DataDirectory, new HostStatus(
+                        Environment.ProcessId, options.HostName, identity.Fingerprint, port, media.Port, pairing.Pin, clients.Peers.Count, client));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    Console.WriteLine($"Could not update the status file: {e.Message}");
+                }
+            }
+        }
+
+        pairing.PinChanged += _ => Publish();
+        lifetime.PairRequested += () =>
+        {
+            Console.WriteLine("The app asked to open pairing.");
+            pairing.Open();
+        };
+        Publish();
+        try
+        {
+            await ServeAsync(listener, catalog, media, pairing, options, lifetime, name =>
+            {
+                client = name;
+                Publish();
+            });
+        }
+        finally
+        {
+            LocalHost.DeleteStatus(options.DataDirectory);
+        }
+
+        return 0;
+    }
+
+    /// <param name="clientChanged">The connected client's name, or null once it leaves.</param>
+    private static async Task ServeAsync(
+        HostListener listener, MonitorCatalog catalog, MediaSocket media, PairingWindow pairing, ServeOptions options, AgentLifetime lifetime, Action<string?> clientChanged)
+    {
         while (!lifetime.IsStopping)
         {
             HostConnection connection;
@@ -108,15 +158,15 @@ internal static class ServeCommand
                 if (connection.Paired && options.Pairing != PairingMode.On)
                     pairing.Close();
 
+                clientChanged(connection.ClientName);
                 using var busy = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 var turnAway = TurnAwayAsync(listener, busy.Token);
                 await new ClientSession(connection, catalog, media, options, lifetime).RunAsync();
                 await busy.CancelAsync();
                 await turnAway;
+                clientChanged(null);
             }
         }
-
-        return 0;
     }
 
     /// <summary>Advertises the host on the local network, again whenever pairing opens or closes.</summary>

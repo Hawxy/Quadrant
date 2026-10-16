@@ -11,7 +11,7 @@ Phase 3 of the plan. The client shows each streamed host monitor in its own wind
 | `Quadrant.Input` | Host: `InputInjector` (SendInput) and `CursorWatcher`. Client: `KeyboardHook` (low-level keyboard hook). |
 | `Quadrant.Transport` | `InputSender`: the client's input datagrams. |
 | `Quadrant.Protocol` | `InputPacket` and `InputEvent`; the `CursorShape` and `CursorState` control messages. |
-| `Quadrant.Client` | The WinUI 3 shell: hosts on the local network, recent hosts, PIN pairing, the monitor picker, settings, session statistics. |
+| `Quadrant.Client` | The WinUI 3 shell: hosts on the local network, recent hosts, PIN pairing, the monitor picker, settings, session statistics, and hosting on this PC (`LocalAgent`). |
 
 ## Decode and present
 
@@ -99,7 +99,13 @@ The shell lists hosts that advertise themselves on the local network (see [trans
 
 `Quadrant.exe` is an unpackaged WinUI 3 app on the Windows App SDK 2.5 runtime.
 
-- **Connect.** Enter an address, or pick a host on this network or a recent host. A host that has not paired with this client asks for the PIN shown in the agent's console or log.
+- **Connect.** Enter an address, or pick a host on this network or a recent host. A host that has not paired with this client asks for the PIN the host shows under This PC (or in the agent's console or log).
+- **This PC.** "Let other PCs connect to this one" starts or stops the host agent on this PC.
+  - The agent runs in its own process from the `Host` folder next to `Quadrant.exe` (the build copies it there; `AgentPath` in the settings overrides it). Hosting goes on after the shell closes, and the shell starts the agent again when it opens with the switch on.
+  - While it runs, the section shows the host's name, its UDP ports, the pairing PIN while pairing is open, the connected client, and every address of this PC with the port, local network first. "Allow a new PC to pair" opens pairing with a new PIN.
+  - The shell reads the agent's status file and signals its stop and pair events (see [host.md](host.md#steering-the-agent-from-the-app)). An agent that exits on its own shows its last log line; the log is `%LocalAppData%\Quadrant\Host\agent.log`.
+  - An agent the shell cannot see into (the service's, or one with another data folder) shows as running elsewhere, and the switch is disabled.
+  - This PC's own host is left out of "On this network".
 - **Monitors.** The picker lists the host's monitors. Each chosen monitor opens in its own window, and the session panel shows each stream's frame rate, latency and decode time.
 - **Settings.** The bitrate ceiling, the least FEC and the client's name live in `%LocalAppData%\Quadrant\Client\settings.json`, beside `identity.txt` and `hosts.txt`. The client's certificate is in the user's certificate store, its key in the TPM.
 - **Forget** removes a host and its pairing.
@@ -150,6 +156,8 @@ Loopback on one machine (RTX 5070 Ti), with the host agent and the client tool b
 - Inject input on its own thread if SendInput ever stalls the host's media receive thread.
 - Input on the secure desktop (UAC, lock screen) waits for Phase 5.
 - NativeAOT for the WinUI shell has not been tried.
+- Start the agent with the user's sign-in, so hosting resumes after a restart without opening the shell.
+- Turn the service's agent on and off from the shell; it runs as SYSTEM, so this needs the service to accept commands.
 - Click through the overlay with a real mouse and keyboard, including dragging the button in a full-screen window, and the shell's discovery list.
 - Keep showing the last picture while a replaced stream's decoder starts, instead of black, and avoid the frames dropped meanwhile.
 - A submenu that fits on neither side of a narrow window overlaps its parent.

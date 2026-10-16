@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Text;
@@ -8,6 +9,7 @@ using Microsoft.UI.Xaml.Input;
 using Quadrant.Protocol;
 using Quadrant.Transport.Control;
 using Quadrant.Transport.Discovery;
+using Quadrant.Transport.Hosting;
 using Quadrant.Transport.Security;
 using VirtualKey = Windows.System.VirtualKey;
 
@@ -16,15 +18,23 @@ namespace Quadrant.Client;
 /// <summary>
 /// The shell: hosts on the local network, recent hosts, connecting (with PIN pairing for a new host), choosing
 /// monitors, settings, and the running session's statistics. Each stream shows in its own window, which
-/// <see cref="RemoteSession"/> opens.
+/// <see cref="RemoteSession"/> opens. It also turns hosting on this PC on and off, and shows the host's ports,
+/// addresses and pairing PIN.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
     private readonly ClientSettings _settings = ClientSettings.Load();
     private readonly DispatcherQueueTimer _statsTimer;
     private readonly HostBrowser _browser = new();
+    private readonly LocalAgent _agent = new();
+    private readonly DispatcherQueueTimer _hostTimer;
     private int _refreshQueued;
     private RemoteSession? _session;
+    private HostStatus? _hostStatus;
+    private bool _updatingSwitch;
+    private bool _stoppingHost;
+    private string _addresses = "";
+    private long _addressesAt;
 
     public MainWindow()
     {
@@ -40,6 +50,118 @@ public sealed partial class MainWindow : Window
         _browser.Found += _ => QueueRefresh();
         _browser.Lost += _ => QueueRefresh();
         RefreshHosts();
+
+        _hostTimer = DispatcherQueue.CreateTimer();
+        _hostTimer.Interval = TimeSpan.FromSeconds(1);
+        _hostTimer.Tick += (_, _) => UpdateHosting();
+        _hostTimer.Start();
+        if (_settings.Hosting && _agent.Check().State == HostingState.Off)
+            StartHost();
+
+        UpdateHosting();
+    }
+
+    private async void OnHostingToggled(object sender, RoutedEventArgs e)
+    {
+        if (_updatingSwitch)
+            return;
+
+        _settings.Hosting = HostingSwitch.IsOn;
+        _settings.Save();
+        if (HostingSwitch.IsOn)
+        {
+            StartHost();
+        }
+        else
+        {
+            _stoppingHost = true;
+            HostingSwitch.IsEnabled = false;
+            HostState.Text = "Stopping the host...";
+            await _agent.StopAsync(_hostStatus);
+            _stoppingHost = false;
+        }
+
+        UpdateHosting();
+    }
+
+    private void OnPairClick(object sender, RoutedEventArgs e)
+    {
+        if (_hostStatus is { } status)
+            LocalAgent.AllowPairing(status);
+    }
+
+    private void StartHost()
+    {
+        try
+        {
+            _agent.Start(_settings.AgentPath);
+        }
+        catch (Exception e) when (e is FileNotFoundException or Win32Exception or IOException or UnauthorizedAccessException)
+        {
+            _settings.Hosting = false;
+            _settings.Save();
+            Show(InfoBarSeverity.Error, $"Could not start the host: {e.Message}");
+        }
+    }
+
+    /// <summary>Shows whether this PC hosts, on which ports and addresses, and the pairing PIN; once a second.</summary>
+    private void UpdateHosting()
+    {
+        if (_stoppingHost)
+            return;
+
+        if (_agent.TakeFailure() is { } failure)
+        {
+            _settings.Hosting = false;
+            _settings.Save();
+            Show(InfoBarSeverity.Error, $"{failure} The full log is {LocalAgent.LogFile}.");
+        }
+
+        var (state, status) = _agent.Check();
+        if (status?.Fingerprint != _hostStatus?.Fingerprint)
+            QueueRefresh();
+
+        _hostStatus = status;
+        _updatingSwitch = true;
+        HostingSwitch.IsOn = state != HostingState.Off;
+        HostingSwitch.IsEnabled = state != HostingState.Elsewhere;
+        _updatingSwitch = false;
+
+        HostState.Text = state switch
+        {
+            HostingState.Running => Describe(status!),
+            HostingState.Starting => "Starting the host...",
+            HostingState.Elsewhere => "A Quadrant host started by the Quadrant service, or with another data folder, is running on this PC. Its ports and PIN are in its console or log.",
+            _ => "Not hosting. Turn this on to stream this PC's monitors to another PC.",
+        };
+        HostAddresses.Text = status is null ? "" : Addresses(status.ControlPort);
+        PairButton.Visibility = status is { Pin: null } ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private static string Describe(HostStatus status)
+    {
+        var text = new StringBuilder($"Hosting as {status.HostName} on UDP {status.ControlPort} (control) and {status.MediaPort} (media).");
+        if (status.Client is { } client)
+            text.Append($" {client} is connected.");
+
+        text.AppendLine();
+        text.AppendLine(status.Pin is { } pin
+            ? $"Pairing PIN: {pin}. A PC connecting for the first time asks for it."
+            : $"{status.PairedClients} paired PC(s); pairing is closed.");
+        text.Append("Other PCs connect to one of these addresses:");
+        return text.ToString();
+    }
+
+    /// <summary>This PC's addresses with the host's port, refreshed every few seconds.</summary>
+    private string Addresses(int port)
+    {
+        if (Environment.TickCount64 - _addressesAt > 5000)
+        {
+            _addresses = string.Join(Environment.NewLine, LocalHost.Addresses().Select(a => $"{$"{a.Address}:{port}",-22} {a.Adapter}"));
+            _addressesAt = Environment.TickCount64;
+        }
+
+        return _addresses;
     }
 
     private void OnConnectClick(object sender, RoutedEventArgs e) => _ = ConnectAsync(AddressBox.Text.Trim());
@@ -98,6 +220,7 @@ public sealed partial class MainWindow : Window
     private void OnClosed(object sender, WindowEventArgs args)
     {
         SaveSettings();
+        _hostTimer.Stop();
         _browser.Dispose();
         _session?.Disconnect("The app closed.");
     }
@@ -173,7 +296,7 @@ public sealed partial class MainWindow : Window
                 Spacing = 12,
                 Children =
                 {
-                    new TextBlock { Text = $"{address} has not paired with this computer. Enter the PIN the host shows (in the Quadrant agent's console or log).", TextWrapping = TextWrapping.Wrap },
+                    new TextBlock { Text = $"{address} has not paired with this computer. Enter the PIN the host shows, under This PC in Quadrant on the host (or in the agent's console or log).", TextWrapping = TextWrapping.Wrap },
                     pinBox,
                 },
             },
@@ -303,7 +426,8 @@ public sealed partial class MainWindow : Window
         NearbyList.Items.Clear();
         foreach (var host in nearby.OrderBy(h => h.Name, StringComparer.CurrentCultureIgnoreCase))
         {
-            if (_settings.Hosts.Any(h => h.Fingerprint == host.Fingerprint))
+            // Paired hosts show under Recent hosts, and this PC's own host is not one to connect to.
+            if (_settings.Hosts.Any(h => h.Fingerprint == host.Fingerprint) || host.Fingerprint == _hostStatus?.Fingerprint)
                 continue;
 
             var detail = host.Version != ControlMessage.ProtocolVersion
