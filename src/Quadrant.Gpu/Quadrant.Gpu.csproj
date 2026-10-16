@@ -18,6 +18,7 @@
     <DxcExe>$(PkgMicrosoft_Direct3D_DXC)\build\native\bin\$(DxcArch)\dxc.exe</DxcExe>
   </PropertyGroup>
   <Target Name="CompileShaders" Inputs="@(Shader);$(DxcExe)" Outputs="@(Shader->'$(IntermediateOutputPath)%(Filename).cso')">
+    <MakeDir Directories="$(IntermediateOutputPath)" />
     <Exec Command="&quot;$(DxcExe)&quot; -nologo -T cs_6_0 -E main -O3 -Qstrip_debug -Qstrip_reflect -Fo &quot;$(IntermediateOutputPath)%(Shader.Filename).cso&quot; &quot;%(Shader.FullPath)&quot;" />
   </Target>
   <Target Name="EmbedShaders" BeforeTargets="BeforeBuild" DependsOnTargets="CompileShaders">
