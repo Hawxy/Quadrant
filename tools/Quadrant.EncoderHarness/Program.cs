@@ -95,6 +95,9 @@ internal static class Program
         Console.WriteLine($"  Supported tools: {Names(caps.SupportedFeatures)}");
         Console.WriteLine($"  Required tools: {Names(caps.RequiredFeatures)}");
         Console.WriteLine($"  Post-encode values: {Names(caps.PostEncodeValues)}");
+        Console.WriteLine($"  Interpolation filters: {Names(caps.Configuration.SupportedInterpolationFilters)}");
+        Console.WriteLine($"  Loop restoration (Y/U/V): {Names(caps.Configuration.SupportedRestorationParams[0])} / {Names(caps.Configuration.SupportedRestorationParams[1])} / {Names(caps.Configuration.SupportedRestorationParams[2])}");
+        Console.WriteLine($"  TX modes (key/inter): {Names(caps.Configuration.SupportedTxModes[0])} / {Names(caps.Configuration.SupportedTxModes[1])}");
     }
 
     private static string Level(D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS level)

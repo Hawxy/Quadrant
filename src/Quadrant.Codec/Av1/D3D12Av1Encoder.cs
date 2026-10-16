@@ -21,6 +21,12 @@ public sealed record Av1EncoderOptions
     /// </summary>
     public double VbvFrames { get; init; } = 16;
 
+    /// <summary>AV1 qindex (1..255) the rate controller starts from; 0 leaves it to the driver.</summary>
+    public uint InitialQp { get; init; }
+
+    /// <summary>Initial VBV fullness as a fraction of its capacity.</summary>
+    public double InitialVbvFullness { get; init; } = 1;
+
     /// <summary>Hard cap on a single frame, in frame budgets at the target bitrate; 0 leaves it to the VBV.</summary>
     public double MaxFrameSizeFrames { get; init; }
 
@@ -34,6 +40,12 @@ public sealed record Av1EncoderOptions
     /// frame heals within one wave without a key frame.
     /// </summary>
     public uint IntraRefreshFrames { get; init; }
+
+    /// <summary>Media Foundation only: long-term reference slots for loss recovery; 0 disables LTR.</summary>
+    public int LtrFrames { get; init; }
+
+    /// <summary>Media Foundation only: a frame is marked into the next LTR slot every this many frames.</summary>
+    public int LtrMarkInterval { get; init; } = 8;
 
     /// <summary>
     /// Reconstructed frames kept for loss recovery (2..8). Frame n lives in AV1 reference slot n mod this value,
@@ -95,7 +107,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     private long _recoverFrom = -1;
     private int _outputLength;
     private bool _rateControlChanged;
-    private bool _vbvEnabled = true;
+    private bool _vbvEnabled;
     private uint _intraRefreshIndex;
 
     public D3D12Av1Encoder(ID3D12Device device, Av1EncoderOptions options)
@@ -107,6 +119,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
             throw new ArgumentException("Reference frames must be between 2 and 8.", nameof(options));
 
         _options = options;
+        _vbvEnabled = options.VbvFrames > 0;
         _dpb = new DpbSlot[options.ReferenceFrames];
         _liveSlots = new int[options.ReferenceFrames];
         _videoDevice = (ID3D12VideoDevice3)device;
@@ -714,9 +727,10 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         _state->Cbr = new D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR
         {
             TargetBitRate = (ulong)bitrateBps,
+            InitialQP = _options.InitialQp,
             MaxFrameBitSize = (ulong)(frameBits * _options.MaxFrameSizeFrames),
             VBVCapacity = (ulong)(frameBits * _options.VbvFrames),
-            InitialVBVFullness = (ulong)(frameBits * _options.VbvFrames),
+            InitialVBVFullness = (ulong)(frameBits * _options.VbvFrames * _options.InitialVbvFullness),
         };
     }
 
@@ -761,6 +775,9 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         if (_options.MaxFrameSizeFrames > 0)
             flags |= D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_MAX_FRAME_SIZE;
 
+        if (_options.InitialQp > 0)
+            flags |= D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_INITIAL_QP;
+
         var desc = new D3D12_VIDEO_ENCODER_RATE_CONTROL
         {
             Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR,
@@ -790,7 +807,8 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     {
         const D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS wanted =
             D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_ORDER_HINT_TOOLS |
-            D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_CDEF_FILTERING;
+            D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_CDEF_FILTERING |
+            D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAGS.D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_QUANTIZATION_DELTAS;
 
         var flags = caps.RequiredFeatures | (caps.SupportedFeatures & wanted);
         if ((flags & caps.SupportedFeatures) != flags)
@@ -833,7 +851,10 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
 
     private static D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS SelectInterpolationFilter(D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS_FLAGS supported)
     {
-        // Flag bit n corresponds to filter value n; prefer EIGHTTAP, otherwise the lowest supported.
+        // Flag bit n corresponds to filter value n; prefer per-block switchable filters, otherwise the lowest supported.
+        if ((supported & D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS_FLAGS.D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS_FLAG_SWITCHABLE) != 0)
+            return D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS.D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS_SWITCHABLE;
+
         for (var i = 0; i <= (int)D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS.D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS_SWITCHABLE; i++)
         {
             if (((int)supported & (1 << i)) != 0)

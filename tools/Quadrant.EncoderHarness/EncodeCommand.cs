@@ -26,6 +26,8 @@ internal static class EncodeCommand
         public uint TileRows = 1;
         public double VbvFrames = 16;
         public double MaxFrameFrames;
+        public double VbvInitial = 1;
+        public uint InitialQp;
         public uint IntraRefresh;
         public int Sessions = 1;
         public int Drop = -1;
@@ -37,6 +39,10 @@ internal static class EncodeCommand
         public bool Debug;
         public string? Output;
         public string? SourceDump;
+        public string Backend = "d3d12";
+        public string MfRecovery = "keyframe";
+        public int Ltr;
+        public int LtrInterval = 8;
     }
 
     public static int Run(ReadOnlySpan<string> args)
@@ -49,11 +55,22 @@ internal static class EncodeCommand
         try
         {
             var adapter = settings.Adapter >= 0 && settings.Adapter < adapters.Count ? adapters[settings.Adapter] : adapters[0];
-            using var device = D3D12Device.Create(adapter).Device;
             Console.WriteLine($"Adapter: {adapter}");
+            if (settings.Backend == "mf")
+            {
+                foreach (var info in MfAv1Encoder.EnumerateHardwareEncoders())
+                    Console.WriteLine($"MF AV1 encoder: {info.Name} ({info.HardwareVendorId})");
+
+                using var d3d11 = D3D11Device.Create(adapter);
+                var recovery = settings.MfRecovery;
+                var refreshFrames = settings.IntraRefresh > 0 ? settings.IntraRefresh : 30u;
+                return Encode(settings, (options, frames) => new MfHarnessEncoder(d3d11.Object, options, frames, adapter.VendorId, recovery, refreshFrames));
+            }
+
+            using var device = D3D12Device.Create(adapter).Device;
             try
             {
-                return Encode(device.Object, settings);
+                return Encode(settings, (options, frames) => new D3D12HarnessEncoder(device.Object, options, frames));
             }
             finally
             {
@@ -68,7 +85,7 @@ internal static class EncodeCommand
         }
     }
 
-    private static int Encode(ID3D12Device device, Settings s)
+    private static int Encode(Settings s, Func<Av1EncoderOptions, IReadOnlyList<SourceFrame>, IHarnessEncoder> createEncoder)
     {
         var options = new Av1EncoderOptions
         {
@@ -78,9 +95,13 @@ internal static class EncodeCommand
             BitrateBps = (long)(s.Mbps * 1_000_000),
             VbvFrames = s.VbvFrames,
             MaxFrameSizeFrames = s.MaxFrameFrames,
+            InitialVbvFullness = s.VbvInitial,
+            InitialQp = s.InitialQp,
             TileColumns = s.TileColumns,
             TileRows = s.TileRows,
-            IntraRefreshFrames = s.IntraRefresh,
+            IntraRefreshFrames = s.Backend == "mf" && s.MfRecovery == "gir" ? 0 : s.IntraRefresh,
+            LtrFrames = s.Backend == "mf" && s.MfRecovery == "ltr" ? Math.Max(s.Ltr, 2) : s.Ltr,
+            LtrMarkInterval = s.LtrInterval,
         };
 
         Console.WriteLine($"Preparing {s.Sessions} session(s) with {s.UniqueFrames} {(s.Stress ? "stress" : "desktop")} {s.Width}x{s.Height} frames each...");
@@ -88,17 +109,10 @@ internal static class EncodeCommand
         try
         {
             for (var k = 0; k < sessions.Length; k++)
-                sessions[k] = new Session(device, s, options, k);
+                sessions[k] = new Session(s, k, frames => createEncoder(options, frames));
 
-            var encoder = sessions[0].Encoder;
-            var level = encoder.Level;
-            Console.WriteLine($"Encoder: AV1 Main level {2 + ((int)level.Level / 4)}.{(int)level.Level % 4} " +
-                              $"{(level.Tier == D3D12_VIDEO_ENCODER_AV1_TIER.D3D12_VIDEO_ENCODER_AV1_TIER_HIGH ? "High" : "Main")}, " +
-                              $"{s.TileColumns}x{s.TileRows} tiles, CBR {s.Mbps} Mbps, VBV {(encoder.VbvSizesApplied ? $"{s.VbvFrames} frame(s)" : "driver default")}, " +
-                              $"max frame {(s.MaxFrameFrames > 0 ? $"{s.MaxFrameFrames} frame(s)" : "off")}, " +
-                              $"intra refresh {(s.IntraRefresh > 0 ? $"{s.IntraRefresh} frames" : "off")}");
-            Console.WriteLine($"Subregion notifications: {Has(encoder.SupportFlags, D3D12_VIDEO_ENCODER_SUPPORT_FLAGS.D3D12_VIDEO_ENCODER_SUPPORT_FLAG_SUBREGION_NOTIFICATION_ARRAY_OF_BUFFERS_AVAILABLE)}, " +
-                              $"texture-array DPB: {Has(encoder.SupportFlags, D3D12_VIDEO_ENCODER_SUPPORT_FLAGS.D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS)}");
+            Console.WriteLine($"Encoder: {sessions[0].Encoder.Description}");
+            Console.WriteLine($"Rate control: CBR {s.Mbps} Mbps at {s.Fps} fps");
 
             if (sessions.Length == 1)
             {
@@ -143,7 +157,7 @@ internal static class EncodeCommand
     {
         private readonly Settings _s;
         private readonly int _index;
-        private readonly IComObject<ID3D12Resource>[] _inputs;
+        private readonly int _inputCount;
         private readonly byte[][]? _sources;
         private readonly long[] _sizes;
         private readonly string? _output;
@@ -152,30 +166,28 @@ internal static class EncodeCommand
         private int _gen0;
         private long _allocated;
 
-        public Session(ID3D12Device device, Settings s, Av1EncoderOptions options, int index)
+        public Session(Settings s, int index, Func<IReadOnlyList<SourceFrame>, IHarnessEncoder> createEncoder)
         {
             _s = s;
             _index = index;
             _sizes = new long[s.Frames];
-            _inputs = new IComObject<ID3D12Resource>[s.UniqueFrames];
+            _inputCount = s.UniqueFrames;
             _sources = s.SourceDump is not null && index == 0 ? new byte[s.UniqueFrames][] : null;
             _output = s.Output is null || s.Sessions == 1 ? s.Output : Path.ChangeExtension(s.Output, $".s{index}.ivf");
 
-            using (var uploader = new Nv12Uploader(device, s.Width, s.Height))
+            var frames = new SourceFrame[s.UniqueFrames];
+            for (var i = 0; i < frames.Length; i++)
             {
-                for (var i = 0; i < _inputs.Length; i++)
-                {
-                    var (luma, chroma) = SyntheticFrames.Generate((int)s.Width, (int)s.Height, i, s.Stress);
-                    _inputs[i] = uploader.CreateTexture(luma, chroma);
-                    if (_sources is not null)
-                        _sources[i] = [.. luma, .. chroma];
-                }
+                var (luma, chroma) = SyntheticFrames.Generate((int)s.Width, (int)s.Height, i, s.Stress);
+                frames[i] = new SourceFrame(luma, chroma);
+                if (_sources is not null)
+                    _sources[i] = [.. luma, .. chroma];
             }
 
-            Encoder = new D3D12Av1Encoder(device, options);
+            Encoder = createEncoder(frames);
         }
 
-        public D3D12Av1Encoder Encoder { get; }
+        public IHarnessEncoder Encoder { get; }
 
         public LatencyHistogram Gpu { get; } = new();
 
@@ -189,7 +201,7 @@ internal static class EncodeCommand
             var period = Stopwatch.Frequency / (double)_s.Fps;
 
             // One warm-up frame keeps first-use costs (shader caches, page faults) out of the measurements.
-            Encoder.Encode(_inputs[0].Object, forceKeyFrame: true);
+            Encoder.Encode(0, forceKeyFrame: true);
 
             using var mmcss = MmcssScope.Enter("Games");
             barrier?.SignalAndWait();
@@ -202,10 +214,10 @@ internal static class EncodeCommand
                     WaitUntil(start + (long)(i * period));
 
                 // Loss feedback reaches the encoder RecoverAfter frames after the drop (about one round trip).
-                if (_s.Drop >= 0 && _s.RecoverAfter >= 0 && i == _s.Drop + _s.RecoverAfter)
-                    Encoder.RecoverFrom(lastGoodBeforeDrop);
-
-                var frame = Encoder.Encode(_inputs[i % _inputs.Length].Object, forceKeyFrame: i == 0);
+                // Backends that cannot re-reference an older frame recover with a key frame instead.
+                var recover = _s.Drop >= 0 && _s.RecoverAfter >= 0 && i == _s.Drop + _s.RecoverAfter;
+                var forceKeyFrame = i == 0 || (recover && !Encoder.RecoverFrom(lastGoodBeforeDrop));
+                var frame = Encoder.Encode(i % _inputCount, forceKeyFrame);
                 Gpu.RecordTicks(frame.GpuTicks);
                 Assemble.RecordTicks(frame.AssembleTicks);
                 _sizes[i] = frame.Length;
@@ -234,11 +246,13 @@ internal static class EncodeCommand
             var actualMbps = _totalBytes * 8.0 / (_s.Frames / (double)_s.Fps) / 1_000_000;
 
             Console.WriteLine($"{prefix}Frames: {_s.Frames} in {Elapsed.TotalSeconds:F2} s ({_s.Frames / Elapsed.TotalSeconds:F0} fps{(_s.Realtime ? ", paced" : ", unpaced")})");
-            Console.WriteLine($"{prefix}Encode latency (submit to resolved), us: p50 {Gpu.PercentileMicroseconds(50)}  p95 {Gpu.PercentileMicroseconds(95)}  p99 {Gpu.PercentileMicroseconds(99)}  max {Gpu.MaxObservedMicroseconds}");
+            Console.WriteLine($"{prefix}Encode latency (submit to output), us: p50 {Gpu.PercentileMicroseconds(50)}  p95 {Gpu.PercentileMicroseconds(95)}  p99 {Gpu.PercentileMicroseconds(99)}  max {Gpu.MaxObservedMicroseconds}");
             Console.WriteLine($"{prefix}Header assembly, us: p50 {Assemble.PercentileMicroseconds(50)}  p99 {Assemble.PercentileMicroseconds(99)}  max {Assemble.MaxObservedMicroseconds}");
             Console.WriteLine($"{prefix}Bitrate: {actualMbps:F2} Mbps actual vs {_s.Mbps:F2} target ({(actualMbps / _s.Mbps - 1) * 100:+0.0;-0.0}%)");
             Console.WriteLine($"{prefix}Frame size, KiB: p50 {sizes[sizes.Length / 2] / 1024.0:F1}  p99 {sizes[(int)(sizes.Length * 0.99)] / 1024.0:F1}  max {sizes[^1] / 1024.0:F1}  budget {budgetBytes / 1024:F1}  key {_keyFrameBytes / 1024.0:F1}");
             Console.WriteLine($"{prefix}GC during loop: {_gen0} gen0 collections, {_allocated / (double)_s.Frames:F0} bytes allocated per frame");
+            if (Encoder.RunNotes is { } notes)
+                Console.WriteLine($"{prefix}{notes}");
             if (_output is not null)
                 Console.WriteLine($"{prefix}Wrote {_output}{(_s.Drop >= 0 ? $" (frame {_s.Drop} dropped)" : "")}");
 
@@ -256,12 +270,7 @@ internal static class EncodeCommand
             }
         }
 
-        public void Dispose()
-        {
-            Encoder?.Dispose();
-            foreach (var input in _inputs)
-                input?.Dispose();
-        }
+        public void Dispose() => Encoder?.Dispose();
     }
 
     private static void WaitUntil(long timestamp)
@@ -283,8 +292,8 @@ internal static class EncodeCommand
 
     private static bool TryParse(ReadOnlySpan<string> args, out Settings settings)
     {
-        const string usage = "Options: --size WxH --fps N --mbps N --frames N --unique N --tiles CxR --vbv N --max-frame N --intra-refresh N " +
-                             "--sessions N --drop N --recover-after N --keep-dropped --adapter N --out file.ivf --dump-source file.nv12 --realtime --stress --debug";
+        const string usage = "Options: --size WxH --fps N --mbps N --frames N --unique N --tiles CxR --vbv N --max-frame N --vbv-initial F --initial-qp N --intra-refresh N " +
+                             "--sessions N --drop N --recover-after N --keep-dropped --adapter N --backend d3d12|mf --mf-recovery keyframe|ltr|gir --ltr N --ltr-interval N --out file.ivf --dump-source file.nv12 --realtime --stress --debug";
 
         settings = new Settings();
         for (var i = 0; i < args.Length; i++)
@@ -324,12 +333,18 @@ internal static class EncodeCommand
                 case "--unique": settings.UniqueFrames = int.Parse(value, inv); break;
                 case "--vbv": settings.VbvFrames = double.Parse(value, inv); break;
                 case "--max-frame": settings.MaxFrameFrames = double.Parse(value, inv); break;
+                case "--vbv-initial": settings.VbvInitial = double.Parse(value, inv); break;
+                case "--initial-qp": settings.InitialQp = uint.Parse(value, inv); break;
                 case "--intra-refresh": settings.IntraRefresh = uint.Parse(value, inv); break;
                 case "--sessions": settings.Sessions = int.Parse(value, inv); break;
                 case "--drop": settings.Drop = int.Parse(value, inv); break;
                 case "--recover-after": settings.RecoverAfter = int.Parse(value, inv); break;
                 case "--adapter": settings.Adapter = int.Parse(value, inv); break;
                 case "--out": settings.Output = value; break;
+                case "--backend": settings.Backend = value; break;
+                case "--mf-recovery": settings.MfRecovery = value; break;
+                case "--ltr": settings.Ltr = int.Parse(value, inv); break;
+                case "--ltr-interval": settings.LtrInterval = int.Parse(value, inv); break;
                 case "--dump-source": settings.SourceDump = value; break;
                 default:
                     Console.Error.WriteLine($"Unknown option {name}. {usage}");
