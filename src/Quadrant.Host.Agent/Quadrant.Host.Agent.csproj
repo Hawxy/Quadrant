@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Quadrant.Host\Quadrant.Host.csproj" />
+    <ProjectReference Include="..\Quadrant.Transport\Quadrant.Transport.csproj" />
   </ItemGroup>
   <Import Project="..\..\eng\NativeApp.targets" />
+  <Import Project="..\..\eng\Quic.targets" />
 </Project>

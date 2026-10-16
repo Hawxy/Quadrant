@@ -1,0 +1,12 @@
+<Project>
+  <!-- NativeAOT publish leaves out msquic.dll, which System.Net.Quic loads at run time on Windows. Copy it from the
+       runtime pack for the target runtime identifier. -->
+  <Target Name="PublishMsQuic" AfterTargets="Publish" Condition="'$(PublishAot)' == 'true'">
+    <ItemGroup>
+      <_MsQuic Include="%(ResolvedRuntimePack.PackageDirectory)\runtimes\$(RuntimeIdentifier)\native\msquic.dll"
+               Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App'" />
+    </ItemGroup>
+    <Error Condition="'@(_MsQuic)' == '' or !Exists('@(_MsQuic)')" Text="msquic.dll was not found in the Microsoft.NETCore.App runtime pack." />
+    <Copy SourceFiles="@(_MsQuic)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

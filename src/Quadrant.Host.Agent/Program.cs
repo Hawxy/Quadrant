@@ -5,23 +5,26 @@ using Quadrant.Gpu;
 namespace Quadrant.Host.Agent;
 
 /// <summary>
-/// The host agent: runs in the interactive session and streams the selected monitors, one capture, convert and encode
-/// pipeline each. Until the transport exists, streams go to IVF files or nowhere, with per-stream statistics every second.
+/// The host agent: runs in the interactive session and streams monitors, one capture, convert and encode pipeline
+/// each. <c>serve</c> streams to a paired client over the network; <c>run</c> streams locally to IVF files or nowhere.
+/// Both print per-stream statistics every second.
 /// </summary>
 internal static class Program
 {
     private static int Main(string[] args)
     {
         GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
-        var command = args.Length > 0 ? args[0] : "run";
+        var command = args.Length > 0 ? args[0] : "serve";
         switch (command)
         {
             case "list":
                 return List();
             case "run":
                 return RunCommand.Execute(args.AsSpan(1));
+            case "serve":
+                return ServeCommand.Execute(args.AsSpan(1));
             default:
-                Console.Error.WriteLine($"Unknown command '{command}'. Commands: list, run");
+                Console.Error.WriteLine($"Unknown command '{command}'. Commands: serve, run, list");
                 return 1;
         }
     }

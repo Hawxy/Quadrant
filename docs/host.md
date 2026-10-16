@@ -9,7 +9,7 @@ Phase 1 of the plan. Until the virtual display driver phase, the host streams it
 | `Quadrant.Capture` | `DdaCapture`: Desktop Duplication into a ring of BGRA textures shared with D3D12, signalled by a shared fence. Skips presents in which nothing on the monitor changed. `DisplayOutputs` lists an adapter's monitors. |
 | `Quadrant.Gpu` | `Nv12Converter`: BGRA to NV12 (limited-range BT.709) compute shader on its own queue, built with DXC at build time. |
 | `Quadrant.Host` | `StreamPipeline`: one monitor's capture → convert → encode chain, with a capture thread and an output thread. `IStreamSink` receives each temporal unit with its timings; `StreamMetrics` summarizes them. |
-| `Quadrant.Host.Agent` | Console process in the interactive session: one pipeline per selected monitor, a status line per stream each second, optional IVF output. Rebuilds a stream when its monitor changes mode. |
+| `Quadrant.Host.Agent` | Console process in the interactive session: one pipeline per selected monitor, a status line per stream each second. `serve` streams to a paired client (see [transport.md](transport.md)); `run` streams locally with optional IVF output. Rebuilds a stream when its monitor changes mode. |
 | `Quadrant.Host.Service` | Windows service (SYSTEM) that keeps one agent running in the console session, restarting it with backoff and moving it when the console session changes. |
 
 Inside a pipeline the GPU queues chain through fences (D3D11 copy → compute convert → video encode), so the CPU waits only for encoded output. The capture thread submits up to the pipeline depth (default 2) ahead of the output thread. Neither thread allocates per frame, under JIT or NativeAOT.
@@ -18,6 +18,7 @@ Inside a pipeline the GPU queues chain through fences (D3D11 copy → compute co
 
 ```
 Quadrant.Host.Agent list
+Quadrant.Host.Agent serve
 Quadrant.Host.Agent run --monitors all --mbps 30
 Quadrant.Host.Agent run --monitors 0:0 --mbps 30 --seconds 10 --out streams
 ```
@@ -33,7 +34,7 @@ sc.exe stop QuadrantHost
 sc.exe delete QuadrantHost
 ```
 
-`appsettings.json` sets the agent's arguments (`Agent:Arguments`), its path (`Agent:Path`, default next to the service) and its log folder (`Agent:LogDirectory`, default `logs` next to the service). Each agent start writes its own log file there.
+`appsettings.json` sets the agent's arguments (`Agent:Arguments`, default `serve`), its path (`Agent:Path`, default next to the service) and its log folder (`Agent:LogDirectory`, default `logs` next to the service). Each agent start writes its own log file there.
 
 The agent stops when the service signals its stop event, and stops itself if the service process disappears, so a crashed or killed service never leaves a capture running.
 
@@ -59,4 +60,3 @@ RTX 5070 Ti, 3440x1440 at 280 Hz (`DISPLAY3`) plus 1440x2560 at 144 Hz (`DISPLAY
 - Cap each stream at its client's refresh rate and flush the last pending change when updates stop, so slightly changing monitors do not take encoder time at the composition rate.
 - Run the agent as a real service (needs an elevated install) and check the session move and the SYSTEM token path.
 - Media Foundation encode fallback for adapters without D3D12 AV1, fed from the D3D12 converter through a shared texture.
-- Transport (Phase 2) replaces the IVF sink.

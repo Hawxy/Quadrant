@@ -7,7 +7,7 @@ public class StreamMetricsTests
     private static long Ms(double milliseconds) => (long)(milliseconds * Stopwatch.Frequency / 1000);
 
     private static StreamFrame Frame(long index, double presentMs, double outputMs, int length, bool key = false, uint missed = 0) =>
-        new(index, key, length, Ms(presentMs), Ms(presentMs + 0.05), Ms(outputMs), Ms(0.02), Ms(outputMs - presentMs - 0.3), Ms(0.01), missed, 0);
+        new(index, key, key ? -1 : index - 1, length, Ms(presentMs), Ms(presentMs + 0.05), Ms(outputMs), Ms(0.02), Ms(outputMs - presentMs - 0.3), Ms(0.01), missed, 0);
 
     [Test]
     public async Task Summarizes_rates_sizes_and_latency_over_the_recorded_span()

@@ -5,12 +5,13 @@ namespace Quadrant.Capture;
 /// <param name="Left">Left edge in desktop coordinates.</param>
 /// <param name="Top">Top edge in desktop coordinates.</param>
 /// <param name="Hdr">True when the output runs in an HDR (PQ, BT.2020) colour space.</param>
-public readonly record struct DisplayOutput(int Index, string Name, int Left, int Top, int Width, int Height, bool Hdr)
+/// <param name="RefreshRate">Whole hertz from the display mode, or 0 if unknown; <see cref="DdaCapture.RefreshRate"/> is exact.</param>
+public readonly record struct DisplayOutput(int Index, string Name, int Left, int Top, int Width, int Height, bool Hdr, uint RefreshRate)
 {
     public bool IsPrimary => Left == 0 && Top == 0;
 
     public override string ToString() =>
-        $"{Index}: {Name} {Width}x{Height} at ({Left},{Top}){(IsPrimary ? ", primary" : "")}{(Hdr ? ", HDR" : "")}";
+        $"{Index}: {Name} {Width}x{Height} {RefreshRate} Hz at ({Left},{Top}){(IsPrimary ? ", primary" : "")}{(Hdr ? ", HDR" : "")}";
 }
 
 /// <summary>Lists the desktop outputs (monitors) attached to an adapter.</summary>
@@ -43,9 +44,18 @@ public static class DisplayOutputs
                 continue;
 
             var r = desc.DesktopCoordinates;
-            outputs.Add(new DisplayOutput((int)i, desc.DeviceName.ToString().TrimEnd('\0'), r.left, r.top, r.right - r.left, r.bottom - r.top, hdr));
+            var name = desc.DeviceName.ToString().TrimEnd('\0');
+            outputs.Add(new DisplayOutput((int)i, name, r.left, r.top, r.right - r.left, r.bottom - r.top, hdr, RefreshRateOf(name)));
         }
 
         return outputs;
+    }
+
+    /// <summary>The current refresh rate of a display in hertz, or 0 if unknown.</summary>
+    private static unsafe uint RefreshRateOf(string deviceName)
+    {
+        var mode = new DEVMODEW { dmSize = (ushort)sizeof(DEVMODEW) };
+        fixed (char* name = deviceName)
+            return Functions.EnumDisplaySettingsW(new PWSTR((nint)name), ENUM_DISPLAY_SETTINGS_MODE.ENUM_CURRENT_SETTINGS, ref mode) ? mode.dmDisplayFrequency : 0;
     }
 }

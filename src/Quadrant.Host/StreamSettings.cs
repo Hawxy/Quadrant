@@ -17,13 +17,20 @@ public sealed record StreamSettings
 
     public double VbvFrames { get; init; } = 16;
 
+    /// <summary>
+    /// Recent frames kept as references (2..8). A recovery can predict from any of them; an older last good frame
+    /// costs a key frame. At high frame rates a loss report arrives several frames after the last good one.
+    /// </summary>
+    public int ReferenceFrames { get; init; } = 8;
+
     /// <summary>The stream stops by itself after this many frames; 0 runs until <see cref="StreamPipeline.Stop"/>.</summary>
     public long MaxFrames { get; init; }
 }
 
 /// <summary>One encoded temporal unit with the timings of its trip through the pipeline (Stopwatch timestamps and ticks).</summary>
 /// <param name="Index">Frame number within the stream, from 0.</param>
-/// <param name="PresentTimestamp">When the desktop image was presented (DXGI LastPresentTime).</param>
+/// <param name="ReferenceFrame">The frame this one predicts from, or -1 for a key frame.</param>
+/// <param name="PresentTimestamp">When the desktop image was presented (DXGI LastPresentTime); for a repeated image, when it was resubmitted.</param>
 /// <param name="AcquiredTimestamp">When DDA handed the image over.</param>
 /// <param name="OutputTimestamp">When the temporal unit was assembled.</param>
 /// <param name="ConvertTicks">GPU time of the BGRA to NV12 conversion, or -1 if not available.</param>
@@ -33,6 +40,7 @@ public sealed record StreamSettings
 public readonly record struct StreamFrame(
     long Index,
     bool IsKeyFrame,
+    long ReferenceFrame,
     int Length,
     long PresentTimestamp,
     long AcquiredTimestamp,

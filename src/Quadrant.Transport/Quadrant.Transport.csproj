@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\Quadrant.Core\Quadrant.Core.csproj" />
+    <ProjectReference Include="..\Quadrant.Interop\Quadrant.Interop.csproj" />
+    <ProjectReference Include="..\Quadrant.Protocol\Quadrant.Protocol.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Quadrant.Transport.Tests" />
+  </ItemGroup>
+</Project>
