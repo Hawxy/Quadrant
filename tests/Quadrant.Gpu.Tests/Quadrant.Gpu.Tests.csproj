@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Quadrant.Gpu\Quadrant.Gpu.csproj" />
+    <PackageReference Include="TUnit" />
+  </ItemGroup>
+  <!-- The tests create D3D12 devices, so the Agility SDK ships next to the test binaries. -->
+  <Import Project="..\..\eng\NativeApp.targets" />
+</Project>

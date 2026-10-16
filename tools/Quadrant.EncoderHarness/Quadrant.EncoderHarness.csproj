@@ -8,6 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Quadrant.Codec\Quadrant.Codec.csproj" />
     <ProjectReference Include="..\..\src\Quadrant.Core\Quadrant.Core.csproj" />
+    <ProjectReference Include="..\..\src\Quadrant.Capture\Quadrant.Capture.csproj" />
   </ItemGroup>
   <Import Project="..\..\eng\NativeApp.targets" />
 </Project>

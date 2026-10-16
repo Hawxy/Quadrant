@@ -3,6 +3,7 @@
     <Project Path="src/Quadrant.Core/Quadrant.Core.csproj" />
     <Project Path="src/Quadrant.Interop/Quadrant.Interop.csproj" />
     <Project Path="src/Quadrant.Gpu/Quadrant.Gpu.csproj" />
+    <Project Path="src/Quadrant.Capture/Quadrant.Capture.csproj" />
     <Project Path="src/Quadrant.Codec/Quadrant.Codec.csproj" />
   </Folder>
   <Folder Name="/tools/">
@@ -11,6 +12,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/Quadrant.Codec.Tests/Quadrant.Codec.Tests.csproj" />
     <Project Path="tests/Quadrant.Core.Tests/Quadrant.Core.Tests.csproj" />
+    <Project Path="tests/Quadrant.Gpu.Tests/Quadrant.Gpu.Tests.csproj" />
     <Project Path="tests/Quadrant.Interop.Tests/Quadrant.Interop.Tests.csproj" />
   </Folder>
 </Solution>

@@ -1,8 +1,29 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <ProjectReference Include="..\Quadrant.Interop\Quadrant.Interop.csproj" />
+    <PackageReference Include="Microsoft.Direct3D.DXC" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
     <AssemblyMetadata Include="D3D12AgilitySdkVersion" Value="$([System.Version]::Parse('$(D3D12AgilityVersion)').Minor)" />
   </ItemGroup>
+
+  <!-- Compute shaders compile to DXIL at build time with the DXC package for the build machine, and are embedded as
+       Quadrant.Gpu.Shaders.<name>.cso. Each shader's entry point is main and its root signature is in the source. -->
+  <ItemGroup>
+    <Shader Include="Shaders\*.hlsl" />
+  </ItemGroup>
+  <PropertyGroup>
+    <DxcArch>x64</DxcArch>
+    <DxcArch Condition="$(NETCoreSdkPortableRuntimeIdentifier.EndsWith('-arm64'))">arm64</DxcArch>
+    <DxcExe>$(PkgMicrosoft_Direct3D_DXC)\build\native\bin\$(DxcArch)\dxc.exe</DxcExe>
+  </PropertyGroup>
+  <Target Name="CompileShaders" Inputs="@(Shader);$(DxcExe)" Outputs="@(Shader->'$(IntermediateOutputPath)%(Filename).cso')">
+    <Exec Command="&quot;$(DxcExe)&quot; -nologo -T cs_6_0 -E main -O3 -Qstrip_debug -Qstrip_reflect -Fo &quot;$(IntermediateOutputPath)%(Shader.Filename).cso&quot; &quot;%(Shader.FullPath)&quot;" />
+  </Target>
+  <Target Name="EmbedShaders" BeforeTargets="BeforeBuild" DependsOnTargets="CompileShaders">
+    <ItemGroup>
+      <EmbeddedResource Include="@(Shader->'$(IntermediateOutputPath)%(Filename).cso')" LogicalName="Quadrant.Gpu.Shaders.%(Filename).cso" />
+      <FileWrites Include="@(Shader->'$(IntermediateOutputPath)%(Filename).cso')" />
+    </ItemGroup>
+  </Target>
 </Project>

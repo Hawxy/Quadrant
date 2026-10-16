@@ -14,11 +14,14 @@ namespace Quadrant.EncoderHarness;
 /// </summary>
 internal static class EncodeCommand
 {
-    private sealed class Settings
+    internal sealed class Settings
     {
         public uint Width = 2560;
         public uint Height = 1440;
         public uint Fps = 240;
+        public bool FpsGiven;
+        public string Source = "synthetic";
+        public int Display;
         public double Mbps = 30;
         public int Frames = 1200;
         public int UniqueFrames = 32;
@@ -72,6 +75,9 @@ internal static class EncodeCommand
             using var device = D3D12Device.Create(adapter).Device;
             try
             {
+                if (settings.Source == "dda")
+                    return DdaEncode.Run(settings, adapter, device.Object);
+
                 return Encode(settings, (options, frames) => new D3D12HarnessEncoder(device.Object, options, frames));
             }
             finally
@@ -324,7 +330,7 @@ internal static class EncodeCommand
     private static bool TryParse(ReadOnlySpan<string> args, out Settings settings)
     {
         const string usage = "Options: --size WxH --fps N --mbps N --frames N --unique N --tiles CxR --vbv N --max-frame N --vbv-initial F --initial-qp N --intra-refresh N " +
-                             "--sessions N --drop N --recover-after N --keep-dropped --adapter N --backend d3d12|mf --mf-recovery keyframe|ltr|gir --ltr N --ltr-interval N --pipeline N --out file.ivf --dump-source file.nv12 --realtime --stagger --stress --debug";
+                             "--sessions N --drop N --recover-after N --keep-dropped --adapter N --backend d3d12|mf --mf-recovery keyframe|ltr|gir --ltr N --ltr-interval N --pipeline N --source synthetic|dda --display N --out file.ivf --dump-source file.nv12 --realtime --stagger --stress --debug";
 
         settings = new Settings();
         for (var i = 0; i < args.Length; i++)
@@ -359,7 +365,9 @@ internal static class EncodeCommand
                     settings.TileColumns = uint.Parse(tiles[0], inv);
                     settings.TileRows = uint.Parse(tiles[1], inv);
                     break;
-                case "--fps": settings.Fps = uint.Parse(value, inv); break;
+                case "--fps": settings.Fps = uint.Parse(value, inv); settings.FpsGiven = true; break;
+                case "--source": settings.Source = value; break;
+                case "--display": settings.Display = int.Parse(value, inv); break;
                 case "--mbps": settings.Mbps = double.Parse(value, inv); break;
                 case "--frames": settings.Frames = int.Parse(value, inv); break;
                 case "--unique": settings.UniqueFrames = int.Parse(value, inv); break;

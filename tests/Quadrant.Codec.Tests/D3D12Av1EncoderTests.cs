@@ -28,6 +28,40 @@ public class D3D12Av1EncoderTests
     }
 
     [Test]
+    public async Task Submitting_and_collecting_on_two_threads_writes_the_same_stream()
+    {
+        using var gpu = TestGpu.Open();
+        var synchronous = gpu.EncodeAll(depth: 1, pipelined: false);
+
+        using var encoder = gpu.CreateEncoder(depth: 2);
+        using var free = new SemaphoreSlim(encoder.PipelineDepth);
+        using var ready = new SemaphoreSlim(0);
+        var submitter = new Thread(() =>
+        {
+            for (var i = 0; i < FrameCount; i++)
+            {
+                free.Wait();
+                encoder.Submit(gpu.Inputs[i], forceKeyFrame: i == 0);
+                ready.Release();
+            }
+        });
+        submitter.Start();
+
+        var collected = new List<byte[]>();
+        for (var i = 0; i < FrameCount; i++)
+        {
+            ready.Wait();
+            encoder.Collect();
+            collected.Add(encoder.EncodedData.ToArray());
+            free.Release();
+        }
+
+        submitter.Join();
+        for (var i = 0; i < FrameCount; i++)
+            await Assert.That(collected[i].SequenceEqual(synchronous[i])).IsTrue().Because($"frame {i} differs");
+    }
+
+    [Test]
     public async Task Steady_state_encoding_does_not_allocate()
     {
         using var gpu = TestGpu.Open();

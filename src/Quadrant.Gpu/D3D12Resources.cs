@@ -27,7 +27,8 @@ public static class D3D12Resources
         DXGI_FORMAT format,
         ushort arraySize = 1,
         D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAGS.D3D12_RESOURCE_FLAG_NONE,
-        D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON)
+        D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON,
+        D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAGS.D3D12_HEAP_FLAG_NONE)
     {
         var desc = new D3D12_RESOURCE_DESC
         {
@@ -40,7 +41,7 @@ public static class D3D12Resources
             SampleDesc = new DXGI_SAMPLE_DESC { Count = 1 },
             Flags = flags,
         };
-        return Create(device, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_DEFAULT, desc, initialState);
+        return Create(device, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_DEFAULT, desc, initialState, heapFlags);
     }
 
     public static D3D12_RESOURCE_BARRIER Transition(nint resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after, uint subresource = AllSubresources)
@@ -88,10 +89,15 @@ public static class D3D12Resources
         D3D12Vtable.Unmap(resource, 0, &range);
     }
 
-    private static IComObject<ID3D12Resource> Create(ID3D12Device device, D3D12_HEAP_TYPE heapType, in D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initialState)
+    private static IComObject<ID3D12Resource> Create(
+        ID3D12Device device,
+        D3D12_HEAP_TYPE heapType,
+        in D3D12_RESOURCE_DESC desc,
+        D3D12_RESOURCE_STATES initialState,
+        D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAGS.D3D12_HEAP_FLAG_NONE)
     {
         var heap = new D3D12_HEAP_PROPERTIES { Type = heapType };
-        device.CreateCommittedResource(heap, D3D12_HEAP_FLAGS.D3D12_HEAP_FLAG_NONE, desc, initialState, 0, typeof(ID3D12Resource).GUID, out var resourcePtr).ThrowOnError();
+        device.CreateCommittedResource(heap, heapFlags, desc, initialState, 0, typeof(ID3D12Resource).GUID, out var resourcePtr).ThrowOnError();
         return ComInterop.Wrap<ID3D12Resource>(resourcePtr);
     }
 }

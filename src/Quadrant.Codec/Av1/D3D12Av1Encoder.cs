@@ -70,6 +70,8 @@ public readonly record struct Av1EncodedFrame(long FrameNumber, long ReferenceFr
 /// control and reference-based loss recovery. <see cref="Submit"/> records and submits a frame while up to
 /// <see cref="Av1EncoderOptions.PipelineDepth"/> frames are in flight; <see cref="Collect"/> returns complete temporal
 /// units in submission order, with headers written on the CPU. <see cref="Encode"/> does both. Neither allocates.
+/// <see cref="Submit"/> and <see cref="Collect"/> may run on two threads, one each; every other member belongs to the
+/// submitting thread, apart from <see cref="WaitForOutput"/>, <see cref="EncodedData"/> and <see cref="FramesInFlight"/>.
 /// </summary>
 public sealed unsafe class D3D12Av1Encoder : IDisposable
 {
@@ -235,7 +237,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     public int PipelineDepth => _contexts.Length;
 
     /// <summary>Frames submitted and not yet collected.</summary>
-    public int FramesInFlight => _inFlight;
+    public int FramesInFlight => Volatile.Read(ref _inFlight);
 
     /// <summary>Changes the CBR target from the next frame, without resetting the encoder.</summary>
     public void SetBitrate(long bitrateBps)
@@ -258,7 +260,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     /// <param name="input">An ID3D12Resource pointer to an NV12 texture in the COMMON state.</param>
     public Av1EncodedFrame Encode(nint input, bool forceKeyFrame = false)
     {
-        if (_inFlight > 0)
+        if (FramesInFlight > 0)
             throw new InvalidOperationException("Encode waits for its own frame; collect the frames in flight first.");
 
         Submit(input, forceKeyFrame);
@@ -270,9 +272,11 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     /// recorded while this one runs on the GPU; at most <see cref="PipelineDepth"/> frames are in flight.
     /// </summary>
     /// <param name="input">An ID3D12Resource pointer to an NV12 texture in the COMMON state, kept alive and unchanged until the frame is collected.</param>
-    public long Submit(nint input, bool forceKeyFrame = false)
+    /// <param name="waitFence">An ID3D12Fence pointer the encode waits for on the GPU, such as the one marking the input's conversion; 0 for none.</param>
+    /// <param name="waitValue">The value <paramref name="waitFence"/> must reach.</param>
+    public long Submit(nint input, bool forceKeyFrame = false, nint waitFence = 0, ulong waitValue = 0)
     {
-        if (_inFlight == _contexts.Length)
+        if (FramesInFlight == _contexts.Length)
             throw new InvalidOperationException("Every pipeline slot holds a frame; collect one first.");
 
         var context = _contexts[_submitIndex];
@@ -302,9 +306,12 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         context.OrderHint = orderHint;
         context.RefOrderHints = _refOrderHints;
         context.SubmittedTicks = Stopwatch.GetTimestamp();
+        if (waitFence != 0)
+            _queue.WaitOnGpu(waitFence, waitValue);
+
         context.FenceValue = _queue.Execute(context.CommandListPtr);
         _submitIndex = (_submitIndex + 1) % _contexts.Length;
-        _inFlight++;
+        Interlocked.Increment(ref _inFlight);
 
         // Key frames refresh every reference slot; inter frames refresh only their own slot.
         if (keyFrame)
@@ -333,24 +340,27 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     /// (<see cref="long.MaxValue"/> for no deadline); true when <see cref="Collect"/> would not block.
     /// </summary>
     public bool WaitForOutput(long deadline) =>
-        _inFlight > 0 && _queue.WaitUntil(_contexts[_collectIndex].FenceValue, deadline);
+        FramesInFlight > 0 && _queue.WaitUntil(_contexts[_collectIndex].FenceValue, deadline);
 
     /// <summary>Waits for the oldest frame in flight and assembles its temporal unit into <see cref="EncodedData"/>.</summary>
     public Av1EncodedFrame Collect()
     {
-        if (_inFlight == 0)
+        if (FramesInFlight == 0)
             throw new InvalidOperationException("No frame is in flight.");
 
         var context = _contexts[_collectIndex];
         _queue.Wait(context.FenceValue);
         var completed = Stopwatch.GetTimestamp();
-        _collectIndex = (_collectIndex + 1) % _contexts.Length;
-        _inFlight--;
-
         var length = AssembleTemporalUnit(context, out var averageQp, out var tileCount);
         var assembled = Stopwatch.GetTimestamp();
         _outputLength = length;
-        return new Av1EncodedFrame(context.FrameNumber, context.ReferenceFrame, length, context.KeyFrame, completed - context.SubmittedTicks, assembled - completed, averageQp, tileCount);
+
+        var frame = new Av1EncodedFrame(context.FrameNumber, context.ReferenceFrame, length, context.KeyFrame, completed - context.SubmittedTicks, assembled - completed, averageQp, tileCount);
+
+        // The slot is free for Submit only once everything in it has been read.
+        _collectIndex = (_collectIndex + 1) % _contexts.Length;
+        Interlocked.Decrement(ref _inFlight);
+        return frame;
     }
 
     private int SlotOf(long frameNumber) => (int)(frameNumber % _dpb.Length);

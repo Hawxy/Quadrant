@@ -29,6 +29,9 @@ public sealed unsafe class D3D12Queue : IDisposable
 
     public IComObject<ID3D12Fence> Fence { get; }
 
+    /// <summary>The ID3D12Fence pointer of <see cref="Fence"/>, for GPU-side waits on other queues.</summary>
+    public nint FencePointer => _fence;
+
     public ulong LastSignaled { get; private set; }
 
     public ulong CompletedValue => D3D12Vtable.GetCompletedValue(_fence);
@@ -43,6 +46,9 @@ public sealed unsafe class D3D12Queue : IDisposable
         D3D12Vtable.ExecuteCommandLists(_queue, 1, &commandList);
         return Signal();
     }
+
+    /// <summary>Makes work submitted after this call wait on the GPU until <paramref name="fence"/> (an ID3D12Fence pointer) reaches <paramref name="value"/>.</summary>
+    public void WaitOnGpu(nint fence, ulong value) => D3D12Vtable.QueueWait(_queue, fence, value).ThrowOnError();
 
     public ulong Signal()
     {
