@@ -7,6 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Quadrant.Codec\Quadrant.Codec.csproj" />
-    <PackageReference Include="Microsoft.Direct3D.D3D12" GeneratePathProperty="true" ExcludeAssets="all" />
   </ItemGroup>
+  <Import Project="..\..\eng\NativeApp.targets" />
 </Project>
