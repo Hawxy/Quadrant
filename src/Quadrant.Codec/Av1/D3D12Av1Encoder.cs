@@ -53,24 +53,29 @@ public sealed record Av1EncoderOptions
     /// </summary>
     public int ReferenceFrames { get; init; } = 4;
 
+    /// <summary>Frames that can be in flight at once (1..4); each has its own command list and output buffers.</summary>
+    public int PipelineDepth { get; init; } = 2;
+
     public double FrameRate => (double)FrameRateNumerator / FrameRateDenominator;
 }
 
 /// <param name="FrameNumber">Sequence number of this frame since the encoder was created.</param>
 /// <param name="ReferenceFrame">Frame this one predicts from, or -1 for a key frame.</param>
 /// <param name="Length">Bytes of the temporal unit in <see cref="D3D12Av1Encoder.EncodedData"/>.</param>
-/// <param name="GpuTicks">Stopwatch ticks from submission until the encode and metadata resolve completed.</param>
+/// <param name="GpuTicks">Stopwatch ticks from submission until collection saw the encode and metadata resolve complete, including time queued behind earlier frames.</param>
 public readonly record struct Av1EncodedFrame(long FrameNumber, long ReferenceFrame, int Length, bool IsKeyFrame, long GpuTicks, long AssembleTicks, ulong AverageQp, int TileCount);
 
 /// <summary>
-/// Low-delay AV1 encoder on the D3D12 video encode API: one in-flight frame, a single forward reference per frame
-/// (no B frames), CBR rate control and reference-based loss recovery. Each call to <see cref="Encode"/> returns a
-/// complete temporal unit with headers written on the CPU.
+/// Low-delay AV1 encoder on the D3D12 video encode API: a single forward reference per frame (no B frames), CBR rate
+/// control and reference-based loss recovery. <see cref="Submit"/> records and submits a frame while up to
+/// <see cref="Av1EncoderOptions.PipelineDepth"/> frames are in flight; <see cref="Collect"/> returns complete temporal
+/// units in submission order, with headers written on the CPU. <see cref="Encode"/> does both. Neither allocates.
 /// </summary>
 public sealed unsafe class D3D12Av1Encoder : IDisposable
 {
     private const uint UnusedReferenceSlot = 0xFF;
     private const byte OrderHintBits = 8;
+    private const int MaxPipelineDepth = 4;
 
     private const D3D12_VIDEO_ENCODER_CODEC Codec = D3D12_VIDEO_ENCODER_CODEC.D3D12_VIDEO_ENCODER_CODEC_AV1;
     private const DXGI_FORMAT InputFormat = DXGI_FORMAT.DXGI_FORMAT_NV12;
@@ -82,11 +87,9 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     private readonly D3D12Queue _queue;
     private readonly IComObject<ID3D12VideoEncoder> _encoder;
     private readonly IComObject<ID3D12VideoEncoderHeap> _heap;
-    private readonly IComObject<ID3D12CommandAllocator> _allocator;
-    private readonly IComObject<ID3D12VideoEncodeCommandList2> _commandList;
-    private readonly IComObject<ID3D12Resource> _bitstream;
-    private readonly IComObject<ID3D12Resource> _opaqueMetadata;
-    private readonly IComObject<ID3D12Resource> _resolvedMetadata;
+    private readonly nint _encoderPtr;
+    private readonly nint _heapPtr;
+    private readonly FrameContext[] _contexts;
     private readonly IComObject<ID3D12Resource>[] _dpbResources;
     private readonly DpbSlot[] _dpb;
     private readonly D3D12_RESOURCE_BARRIER[] _barriers = new D3D12_RESOURCE_BARRIER[24];
@@ -109,6 +112,9 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     private bool _rateControlChanged;
     private bool _vbvEnabled;
     private uint _intraRefreshIndex;
+    private int _submitIndex;
+    private int _collectIndex;
+    private int _inFlight;
 
     public D3D12Av1Encoder(ID3D12Device device, Av1EncoderOptions options)
     {
@@ -117,6 +123,9 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
 
         if (options.ReferenceFrames is < 2 or > Av1Obu.NumRefFrames)
             throw new ArgumentException("Reference frames must be between 2 and 8.", nameof(options));
+
+        if (options.PipelineDepth is < 1 or > MaxPipelineDepth)
+            throw new ArgumentException($"Pipeline depth must be between 1 and {MaxPipelineDepth}.", nameof(options));
 
         _options = options;
         _vbvEnabled = options.VbvFrames > 0;
@@ -173,6 +182,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
             };
             _videoDevice.CreateVideoEncoder(encoderDesc, typeof(ID3D12VideoEncoder).GUID, out var encoderPtr).ThrowOnError();
             _encoder = ComInterop.Wrap<ID3D12VideoEncoder>(encoderPtr);
+            _encoderPtr = ComInterop.InterfacePointer(_encoder);
 
             var heapDesc = new D3D12_VIDEO_ENCODER_HEAP_DESC
             {
@@ -184,25 +194,21 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
             };
             _videoDevice.CreateVideoEncoderHeap(heapDesc, typeof(ID3D12VideoEncoderHeap).GUID, out var heapPtr).ThrowOnError();
             _heap = ComInterop.Wrap<ID3D12VideoEncoderHeap>(heapPtr);
+            _heapPtr = ComInterop.InterfacePointer(_heap);
 
             _queue = new D3D12Queue(device, D3D12_COMMAND_LIST_TYPE.D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE);
-            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE.D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE, typeof(ID3D12CommandAllocator).GUID, out var allocatorPtr).ThrowOnError();
-            _allocator = ComInterop.Wrap<ID3D12CommandAllocator>(allocatorPtr);
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE.D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE, _allocator.Object, null, typeof(ID3D12VideoEncodeCommandList2).GUID, out var listPtr).ThrowOnError();
-            _commandList = ComInterop.Wrap<ID3D12VideoEncodeCommandList2>(listPtr);
-            _commandList.Object.Close().ThrowOnError();
-
             _dpbResources = CreateDpb(device, options, supportFlags);
 
             var alignment = Math.Max(requirements.CompressedBitstreamBufferAccessAlignment, 1u);
             _bitstreamCapacity = AlignUp(((ulong)options.Width * options.Height * 3 / 2) + (64 * 1024), alignment);
-            _bitstream = D3D12Resources.CreateBuffer(device, _bitstreamCapacity, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COPY_DEST);
-            _opaqueMetadata = D3D12Resources.CreateBuffer(device, requirements.MaxEncoderOutputMetadataBufferSize, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
 
             var maxTiles = (int)(options.TileColumns * options.TileRows);
             _resolvedMetadataSize = (ulong)(sizeof(D3D12_VIDEO_ENCODER_OUTPUT_METADATA) + (maxTiles * sizeof(D3D12_VIDEO_ENCODER_FRAME_SUBREGION_METADATA)) +
                 sizeof(D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES) + sizeof(D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES));
-            _resolvedMetadata = D3D12Resources.CreateBuffer(device, _resolvedMetadataSize, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COPY_DEST);
+
+            _contexts = new FrameContext[options.PipelineDepth];
+            for (var i = 0; i < _contexts.Length; i++)
+                _contexts[i] = new FrameContext(device, _bitstreamCapacity, requirements.MaxEncoderOutputMetadataBufferSize, _resolvedMetadataSize);
 
             _tiles = new Av1TileSlice[maxTiles];
             _output = new byte[_bitstreamCapacity + 4096];
@@ -223,8 +229,13 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
 
     public Av1SequenceHeader SequenceHeader => _sequenceHeader;
 
-    /// <summary>The temporal unit produced by the last <see cref="Encode"/> call.</summary>
+    /// <summary>The temporal unit assembled by the last <see cref="Collect"/> or <see cref="Encode"/> call.</summary>
     public ReadOnlySpan<byte> EncodedData => _output.AsSpan(0, _outputLength);
+
+    public int PipelineDepth => _contexts.Length;
+
+    /// <summary>Frames submitted and not yet collected.</summary>
+    public int FramesInFlight => _inFlight;
 
     /// <summary>Changes the CBR target from the next frame, without resetting the encoder.</summary>
     public void SetBitrate(long bitrateBps)
@@ -243,9 +254,28 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         return IsReferenceAvailable(lastGoodFrame);
     }
 
-    /// <summary>Encodes an NV12 texture in the COMMON state and waits for the result.</summary>
-    public Av1EncodedFrame Encode(ID3D12Resource input, bool forceKeyFrame = false)
+    /// <summary>Encodes one frame and waits for it: <see cref="Submit"/> then <see cref="Collect"/>, with nothing else in flight.</summary>
+    /// <param name="input">An ID3D12Resource pointer to an NV12 texture in the COMMON state.</param>
+    public Av1EncodedFrame Encode(nint input, bool forceKeyFrame = false)
     {
+        if (_inFlight > 0)
+            throw new InvalidOperationException("Encode waits for its own frame; collect the frames in flight first.");
+
+        Submit(input, forceKeyFrame);
+        return Collect();
+    }
+
+    /// <summary>
+    /// Records and submits an encode without waiting for it, and returns its frame number. The next frame can be
+    /// recorded while this one runs on the GPU; at most <see cref="PipelineDepth"/> frames are in flight.
+    /// </summary>
+    /// <param name="input">An ID3D12Resource pointer to an NV12 texture in the COMMON state, kept alive and unchanged until the frame is collected.</param>
+    public long Submit(nint input, bool forceKeyFrame = false)
+    {
+        if (_inFlight == _contexts.Length)
+            throw new InvalidOperationException("Every pipeline slot holds a frame; collect one first.");
+
+        var context = _contexts[_submitIndex];
         var frameNumber = _frameNumber;
         var referenceFrame = _recoverFrom >= 0 ? _recoverFrom : frameNumber - 1;
         _recoverFrom = -1;
@@ -262,17 +292,19 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         var reconSlot = SlotOf(frameNumber);
         CollectLiveSlots(keyFrame, reconSlot);
         var orderHint = _pictureIndex & ((1u << OrderHintBits) - 1);
-        FillPictureControl(keyFrame, orderHint, referenceSlot, reconSlot);
+        FillPictureControl(context.Picture, keyFrame, orderHint, referenceSlot, reconSlot);
+        RecordCommands(context, input, reconSlot);
 
-        var inputPtr = ComObject.ToComInstanceOfTypeNoAddRef<ID3D12Resource>(input);
-        RecordCommands(inputPtr, reconSlot);
-
-        var submitted = Stopwatch.GetTimestamp();
-        _queue.Wait(_queue.Execute(_commandList.Object));
-        var completed = Stopwatch.GetTimestamp();
-
-        var frame = AssembleTemporalUnit(keyFrame, orderHint, out var averageQp, out var tileCount);
-        var assembled = Stopwatch.GetTimestamp();
+        // The frame header signals the slot order hints as they are before this frame refreshes them.
+        context.FrameNumber = frameNumber;
+        context.ReferenceFrame = referenceFrame;
+        context.KeyFrame = keyFrame;
+        context.OrderHint = orderHint;
+        context.RefOrderHints = _refOrderHints;
+        context.SubmittedTicks = Stopwatch.GetTimestamp();
+        context.FenceValue = _queue.Execute(context.CommandListPtr);
+        _submitIndex = (_submitIndex + 1) % _contexts.Length;
+        _inFlight++;
 
         // Key frames refresh every reference slot; inter frames refresh only their own slot.
         if (keyFrame)
@@ -293,9 +325,32 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         _frameNumber++;
         _pictureIndex++;
         _rateControlChanged = false;
+        return frameNumber;
+    }
 
-        _outputLength = frame;
-        return new Av1EncodedFrame(frameNumber, referenceFrame, frame, keyFrame, completed - submitted, assembled - completed, averageQp, tileCount);
+    /// <summary>
+    /// Waits for the oldest frame in flight until the <see cref="Stopwatch"/> timestamp <paramref name="deadline"/>
+    /// (<see cref="long.MaxValue"/> for no deadline); true when <see cref="Collect"/> would not block.
+    /// </summary>
+    public bool WaitForOutput(long deadline) =>
+        _inFlight > 0 && _queue.WaitUntil(_contexts[_collectIndex].FenceValue, deadline);
+
+    /// <summary>Waits for the oldest frame in flight and assembles its temporal unit into <see cref="EncodedData"/>.</summary>
+    public Av1EncodedFrame Collect()
+    {
+        if (_inFlight == 0)
+            throw new InvalidOperationException("No frame is in flight.");
+
+        var context = _contexts[_collectIndex];
+        _queue.Wait(context.FenceValue);
+        var completed = Stopwatch.GetTimestamp();
+        _collectIndex = (_collectIndex + 1) % _contexts.Length;
+        _inFlight--;
+
+        var length = AssembleTemporalUnit(context, out var averageQp, out var tileCount);
+        var assembled = Stopwatch.GetTimestamp();
+        _outputLength = length;
+        return new Av1EncodedFrame(context.FrameNumber, context.ReferenceFrame, length, context.KeyFrame, completed - context.SubmittedTicks, assembled - completed, averageQp, tileCount);
     }
 
     private int SlotOf(long frameNumber) => (int)(frameNumber % _dpb.Length);
@@ -322,9 +377,9 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         frameNumber >= 0 && frameNumber < _frameNumber && _frameNumber - frameNumber < _dpb.Length &&
         _dpb[SlotOf(frameNumber)].FrameNumber == frameNumber;
 
-    private void FillPictureControl(bool keyFrame, uint orderHint, int referenceSlot, int reconSlot)
+    private void FillPictureControl(D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA* picture, bool keyFrame, uint orderHint, int referenceSlot, int reconSlot)
     {
-        ref var pic = ref _state->Picture;
+        ref var pic = ref *picture;
         pic = default;
         pic.FrameType = keyFrame ? D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE.D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE_KEY_FRAME : D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE.D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE_INTER_FRAME;
         if (_autoSegmentation)
@@ -361,13 +416,14 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         }
     }
 
-    private void RecordCommands(nint input, int reconSlot)
+    private void RecordCommands(FrameContext context, nint input, int reconSlot)
     {
-        _allocator.Object.Reset().ThrowOnError();
-        var list = _commandList.Object;
-        list.Reset(_allocator.Object).ThrowOnError();
+        // The allocator's previous frame has completed: Submit reuses a context only after Collect waited for it.
+        D3D12Vtable.ResetAllocator(context.AllocatorPtr).ThrowOnError();
+        var list = context.CommandListPtr;
+        D3D12Vtable.ResetVideoEncodeList(list, context.AllocatorPtr).ThrowOnError();
 
-        var opaque = _opaqueMetadata.ToComInstanceNoAddRef();
+        var opaque = context.OpaqueMetadataPtr;
         ref var recon = ref _dpb[reconSlot];
 
         var count = 0;
@@ -376,7 +432,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         count = AddSlotBarriers(count, recon, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE);
         for (var i = 0; i < _liveCount; i++)
             count = AddSlotBarriers(count, _dpb[_liveSlots[i]], D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ);
-        list.ResourceBarrier((uint)count, _barriers);
+        FlushBarriers(list, count);
 
         var references = default(D3D12_VIDEO_ENCODE_REFERENCE_FRAMES);
         if (_liveCount > 0)
@@ -430,7 +486,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
             {
                 IntraRefreshFrameIndex = intraRefreshIndex,
                 Flags = D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_USED_AS_REFERENCE_PICTURE,
-                PictureControlCodecData = PictureDesc(),
+                PictureControlCodecData = PictureDesc(context),
                 ReferenceFrames = references,
             },
             pInputFrame = input,
@@ -438,7 +494,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
 
         var outputArgs = new D3D12_VIDEO_ENCODER_ENCODEFRAME_OUTPUT_ARGUMENTS
         {
-            Bitstream = new D3D12_VIDEO_ENCODER_COMPRESSED_BITSTREAM { pBuffer = _bitstream.ToComInstanceNoAddRef() },
+            Bitstream = new D3D12_VIDEO_ENCODER_COMPRESSED_BITSTREAM { pBuffer = context.BitstreamPtr },
             ReconstructedPicture = new D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE
             {
                 pReconstructedPicture = recon.Resource,
@@ -446,12 +502,12 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
             },
             EncoderOutputMetadata = new D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER { pBuffer = opaque },
         };
-        list.EncodeFrame(_encoder.Object, _heap.Object, inputArgs, outputArgs);
+        D3D12Vtable.EncodeFrame(list, _encoderPtr, _heapPtr, &inputArgs, &outputArgs);
 
         count = 0;
         _barriers[count++] = D3D12Resources.Transition(opaque, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ);
         _barriers[count++] = D3D12Resources.Transition(input, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
-        list.ResourceBarrier((uint)count, _barriers);
+        FlushBarriers(list, count);
 
         var resolveInput = new D3D12_VIDEO_ENCODER_RESOLVE_METADATA_INPUT_ARGUMENTS
         {
@@ -463,18 +519,24 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         };
         var resolveOutput = new D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS
         {
-            ResolvedLayoutMetadata = new D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER { pBuffer = _resolvedMetadata.ToComInstanceNoAddRef() },
+            ResolvedLayoutMetadata = new D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER { pBuffer = context.ResolvedMetadataPtr },
         };
-        list.ResolveEncoderOutputMetadata(resolveInput, resolveOutput);
+        D3D12Vtable.ResolveEncoderOutputMetadata(list, &resolveInput, &resolveOutput);
 
         count = 0;
         _barriers[count++] = D3D12Resources.Transition(opaque, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
         count = AddSlotBarriers(count, recon, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
         for (var i = 0; i < _liveCount; i++)
             count = AddSlotBarriers(count, _dpb[_liveSlots[i]], D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
-        list.ResourceBarrier((uint)count, _barriers);
+        FlushBarriers(list, count);
 
-        list.Close().ThrowOnError();
+        D3D12Vtable.CloseVideoEncodeList(list).ThrowOnError();
+    }
+
+    private void FlushBarriers(nint list, int count)
+    {
+        fixed (D3D12_RESOURCE_BARRIER* barriers = _barriers)
+            D3D12Vtable.VideoEncodeResourceBarrier(list, (uint)count, barriers);
     }
 
     private int AddSlotBarriers(int count, in DpbSlot slot, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
@@ -491,9 +553,9 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         return count;
     }
 
-    private int AssembleTemporalUnit(bool keyFrame, uint orderHint, out ulong averageQp, out int tileCount)
+    private int AssembleTemporalUnit(FrameContext context, out ulong averageQp, out int tileCount)
     {
-        var resolved = (byte*)D3D12Resources.Map(_resolvedMetadata.Object, _resolvedMetadataSize);
+        var resolved = (byte*)D3D12Resources.Map(context.ResolvedMetadataPtr, _resolvedMetadataSize);
         try
         {
             var metadata = (D3D12_VIDEO_ENCODER_OUTPUT_METADATA*)resolved;
@@ -517,53 +579,52 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
             }
 
             var tileSlices = _tiles.AsSpan(0, tileCount);
-            var header = BuildFrameHeader(keyFrame, orderHint, *tiles, *postEncode, Av1Obu.TileSizeBytesFor(tileSlices));
+            var header = BuildFrameHeader(context, *tiles, *postEncode, Av1Obu.TileSizeBytesFor(tileSlices));
 
             var output = _output.AsSpan();
             var length = Av1Obu.WriteTemporalDelimiter(output);
-            if (keyFrame)
+            if (context.KeyFrame)
                 length += Av1Obu.WriteSequenceHeader(output[length..], _sequenceHeader);
 
             length += Av1Obu.WriteFrameHeader(output[length..], _sequenceHeader, header);
 
             var bitstreamBytes = metadata->EncodedBitstreamWrittenBytesCount;
-            var bitstream = (byte*)D3D12Resources.Map(_bitstream.Object, bitstreamBytes);
+            var bitstream = (byte*)D3D12Resources.Map(context.BitstreamPtr, bitstreamBytes);
             try
             {
                 length += Av1Obu.WriteTileGroup(output[length..], new ReadOnlySpan<byte>(bitstream, (int)bitstreamBytes), tileSlices, header.TileSizeBytes);
             }
             finally
             {
-                D3D12Resources.Unmap(_bitstream.Object, 0);
+                D3D12Resources.Unmap(context.BitstreamPtr, 0);
             }
 
             return length;
         }
         finally
         {
-            D3D12Resources.Unmap(_resolvedMetadata.Object, 0);
+            D3D12Resources.Unmap(context.ResolvedMetadataPtr, 0);
         }
     }
 
     private Av1FrameHeader BuildFrameHeader(
-        bool keyFrame,
-        uint orderHint,
+        FrameContext context,
         in D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES tiles,
         in D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES postEncode,
         byte tileSizeBytes)
     {
-        ref var pic = ref _state->Picture;
+        ref var pic = ref *context.Picture;
         var reported = _caps.PostEncodeValues;
 
         var header = new Av1FrameHeader
         {
             FrameType = pic.FrameType,
-            OrderHint = orderHint,
+            OrderHint = context.OrderHint,
             PrimaryRefFrame = Has(reported, D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_PRIMARY_REF_FRAME)
                 ? (byte)postEncode.PrimaryRefFrame
                 : (byte)pic.PrimaryRefFrame,
             RefreshFrameFlags = (byte)pic.RefreshFrameFlags,
-            RefOrderHint = _refOrderHints,
+            RefOrderHint = context.RefOrderHints,
             FrameWidth = _options.Width,
             FrameHeight = _options.Height,
             InterpolationFilter = pic.InterpolationFilter,
@@ -589,7 +650,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
 
         var reportsIndices = Has(reported, D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS.D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_REFERENCE_INDICES);
         for (var i = 0; i < Av1Obu.RefsPerFrame; i++)
-            header.RefFrameIdx[i] = (byte)(reportsIndices && !keyFrame ? postEncode.ReferenceIndices[i] : pic.ReferenceIndices[i]);
+            header.RefFrameIdx[i] = (byte)(reportsIndices && !context.KeyFrame ? postEncode.ReferenceIndices[i] : pic.ReferenceIndices[i]);
 
         return header;
     }
@@ -704,7 +765,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         if ((supportFlags & D3D12_VIDEO_ENCODER_SUPPORT_FLAGS.D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS) != 0)
         {
             var array = D3D12Resources.CreateTexture2D(device, options.Width, options.Height, InputFormat, (ushort)_dpb.Length, flags);
-            var pointer = array.ToComInstanceNoAddRef();
+            var pointer = ComInterop.InterfacePointer(array);
             for (var i = 0; i < _dpb.Length; i++)
                 _dpb[i] = new DpbSlot { Resource = pointer, Subresource = (uint)i, IsArraySlice = true, FrameNumber = -1 };
 
@@ -715,7 +776,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         for (var i = 0; i < _dpb.Length; i++)
         {
             textures[i] = D3D12Resources.CreateTexture2D(device, options.Width, options.Height, InputFormat, 1, flags);
-            _dpb[i] = new DpbSlot { Resource = textures[i].ToComInstanceNoAddRef(), FrameNumber = -1 };
+            _dpb[i] = new DpbSlot { Resource = ComInterop.InterfacePointer(textures[i]), FrameNumber = -1 };
         }
 
         return textures;
@@ -796,10 +857,10 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         return desc;
     }
 
-    private D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA PictureDesc()
+    private static D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA PictureDesc(FrameContext context)
     {
         var desc = new D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA { DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA) };
-        desc.Anonymous.pAV1PicData = (nint)(&_state->Picture);
+        desc.Anonymous.pAV1PicData = (nint)context.Picture;
         return desc;
     }
 
@@ -879,14 +940,15 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     public void Dispose()
     {
         _queue?.WaitIdle();
-        _commandList?.Dispose();
-        _allocator?.Dispose();
+        if (_contexts is not null)
+        {
+            foreach (var context in _contexts)
+                context?.Dispose();
+        }
+
         _queue?.Dispose();
         _heap?.Dispose();
         _encoder?.Dispose();
-        _bitstream?.Dispose();
-        _opaqueMetadata?.Dispose();
-        _resolvedMetadata?.Dispose();
         if (_dpbResources is not null)
         {
             foreach (var resource in _dpbResources)
@@ -919,9 +981,84 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         public D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR Cbr;
         public D3D12_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC Resolution;
         public D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES Tiles;
-        public D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA Picture;
         public D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOLUTION_SUPPORT_LIMITS ResolutionLimits;
         public fixed long ReferenceTextures[Av1Obu.NumRefFrames];
         public fixed uint ReferenceSubresources[Av1Obu.NumRefFrames];
+    }
+
+    /// <summary>
+    /// One pipeline slot: the command list and buffers a frame uses on the GPU, and the picture control and state its
+    /// headers are written from once it completes. Interface pointers are cached for allocation-free calls.
+    /// </summary>
+    private sealed class FrameContext : IDisposable
+    {
+        private const D3D12_COMMAND_LIST_TYPE VideoEncode = D3D12_COMMAND_LIST_TYPE.D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE;
+
+        private readonly IComObject<ID3D12CommandAllocator>? _allocator;
+        private readonly IComObject<ID3D12VideoEncodeCommandList2>? _commandList;
+        private readonly IComObject<ID3D12Resource>? _bitstream;
+        private readonly IComObject<ID3D12Resource>? _opaqueMetadata;
+        private readonly IComObject<ID3D12Resource>? _resolvedMetadata;
+
+        public FrameContext(ID3D12Device device, ulong bitstreamCapacity, ulong opaqueMetadataSize, ulong resolvedMetadataSize)
+        {
+            try
+            {
+                Picture = (D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA*)NativeMemory.AllocZeroed((nuint)sizeof(D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA));
+
+                device.CreateCommandAllocator(VideoEncode, typeof(ID3D12CommandAllocator).GUID, out var allocatorPtr).ThrowOnError();
+                _allocator = ComInterop.Wrap<ID3D12CommandAllocator>(allocatorPtr);
+                device.CreateCommandList(0, VideoEncode, _allocator.Object, null, typeof(ID3D12VideoEncodeCommandList2).GUID, out var listPtr).ThrowOnError();
+                _commandList = ComInterop.Wrap<ID3D12VideoEncodeCommandList2>(listPtr);
+                _commandList.Object.Close().ThrowOnError();
+
+                _bitstream = D3D12Resources.CreateBuffer(device, bitstreamCapacity, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COPY_DEST);
+                _opaqueMetadata = D3D12Resources.CreateBuffer(device, opaqueMetadataSize, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COMMON);
+                _resolvedMetadata = D3D12Resources.CreateBuffer(device, resolvedMetadataSize, D3D12_HEAP_TYPE.D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATES.D3D12_RESOURCE_STATE_COPY_DEST);
+
+                AllocatorPtr = ComInterop.InterfacePointer(_allocator);
+                CommandListPtr = ComInterop.InterfacePointer(_commandList);
+                BitstreamPtr = ComInterop.InterfacePointer(_bitstream);
+                OpaqueMetadataPtr = ComInterop.InterfacePointer(_opaqueMetadata);
+                ResolvedMetadataPtr = ComInterop.InterfacePointer(_resolvedMetadata);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public nint AllocatorPtr { get; }
+
+        public nint CommandListPtr { get; }
+
+        public nint BitstreamPtr { get; }
+
+        public nint OpaqueMetadataPtr { get; }
+
+        public nint ResolvedMetadataPtr { get; }
+
+        /// <summary>Picture control the frame was encoded with; native so the encode arguments can point at it.</summary>
+        public D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA* Picture { get; }
+
+        public ulong FenceValue;
+        public long FrameNumber;
+        public long ReferenceFrame;
+        public bool KeyFrame;
+        public uint OrderHint;
+        public long SubmittedTicks;
+        public Av1RefOrderHints RefOrderHints;
+
+        public void Dispose()
+        {
+            _commandList?.Dispose();
+            _allocator?.Dispose();
+            _bitstream?.Dispose();
+            _opaqueMetadata?.Dispose();
+            _resolvedMetadata?.Dispose();
+            if (Picture is not null)
+                NativeMemory.Free(Picture);
+        }
     }
 }

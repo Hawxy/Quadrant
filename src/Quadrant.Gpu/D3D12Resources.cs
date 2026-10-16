@@ -71,6 +71,23 @@ public static class D3D12Resources
         resource.Unmap(0, (nint)(&range));
     }
 
+    /// <inheritdoc cref="Map(ID3D12Resource, ulong)"/>
+    /// <param name="resource">An ID3D12Resource pointer.</param>
+    public static unsafe nint Map(nint resource, ulong readBytes)
+    {
+        var range = new D3D12_RANGE { Begin = 0, End = (nuint)readBytes };
+        void* data;
+        D3D12Vtable.Map(resource, 0, &range, &data).ThrowOnError();
+        return (nint)data;
+    }
+
+    /// <param name="resource">An ID3D12Resource pointer.</param>
+    public static unsafe void Unmap(nint resource, ulong writtenBytes)
+    {
+        var range = new D3D12_RANGE { Begin = 0, End = (nuint)writtenBytes };
+        D3D12Vtable.Unmap(resource, 0, &range);
+    }
+
     private static IComObject<ID3D12Resource> Create(ID3D12Device device, D3D12_HEAP_TYPE heapType, in D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES initialState)
     {
         var heap = new D3D12_HEAP_PROPERTIES { Type = heapType };

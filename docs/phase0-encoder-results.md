@@ -20,23 +20,27 @@ Baseline for the go/no-go gate in the plan. All numbers are from `tools/Quadrant
 | Capability probe | AV1 Main 2.0–6.3 High, NV12/P010, CQP/CBR/VBR/QVBR/QP map, uniform and configurable tile grids, switchable interpolation, quantization deltas; no loop restoration types |
 | Bitstream validity | Every stream decodes with zero errors in libaom and bit-identically in libaom, D3D11VA and CUDA (1x1 and 2x2 tiles, 1080p and 1440p, 120–1200 frames) |
 | Quality at high bitrate | 62–66 dB luma PSNR at 150 Mbps 1080p60: headers match what the encoder coded |
-| 1440p240, 30 Mbps, paced, 1 session | encode latency p50 2.6 ms, p99 3.5 ms (JIT); p50 2.1 ms, p99 2.4 ms (AOT); header assembly p50 10 µs |
-| Concurrent 1440p240 sessions | 4 sessions at full 240 fps each (960 fps combined), worst p99 5.1 ms |
-| Loss recovery (frame dropped, feedback 2 frames later) | One frozen frame, then full quality from a 4.4 KB recovery frame with no key frame |
-| Hot-path allocations | 0 gen0 GCs; 48 B/frame (JIT), 552 B/frame (AOT) from generated COM marshalling |
+| 1440p240, 30 Mbps, paced, 1 session | Capture to output p50 2.8 ms, p99 3.9 ms; encode (submit to output) p50 2.3 ms, p99 3.4 ms; header assembly p50 5 µs (AOT, JIT within 0.1 ms). Encode latency moves by a few tenths of a millisecond between runs with the GPU's clock state |
+| Concurrent 1440p240 sessions | 4 sessions at full 240 fps each (960 fps combined, about 89% of the 1,082 fps the encoder sustains unpaced). Worst p99 capture to output 8.7 ms when all sessions capture at the same instant, 5.6 ms when captures are staggered across the frame period (finding 13) |
+| Pipelining (2–3 frames in flight) | Unpaced throughput of one session rises from 461 to 480 fps; paced latency is unchanged (finding 12) |
+| Loss recovery (frame dropped, feedback 2 frames later) | One frozen frame, then full quality from a 4.4 KB recovery frame with no key frame, at every pipeline depth |
+| Hot-path allocations | 0 bytes in total over every measured loop and 0 gen0 GCs, under JIT and NativeAOT, 1–4 sessions, pipeline depth 1–3 |
 
 ## D3D12 Video Encode vs Media Foundation
 
-Same GPU, same synthetic desktop content, CBR, VBV 16 frames, one frame in flight, one key frame per run.
+Same GPU, same synthetic desktop content, CBR, VBV 16 frames, one key frame per run. D3D12 runs at its default pipeline depth of 2; MF runs one frame at a time. Capture to output runs from the time a paced frame is due until its temporal unit is ready.
 
 | | D3D12 Video Encode | Media Foundation (NVIDIA AV1 MFT) |
 |---|---|---|
 | 1080p60, 12 Mbps: luma PSNR key / mean | 48.6 / 64.8 dB at 3.6 Mbps | 52.0 / 64.3 dB at 2.4 Mbps |
-| 1440p240, 30 Mbps, paced: latency p50 / p99 (JIT) | 2.6 / 3.5 ms | 2.4 / 3.5 ms |
-| 1440p240 latency p50 / p99 (AOT) | 2.1 / 2.4 ms | 2.4 / 2.6 ms |
+| 1440p240, 30 Mbps, paced: capture to output p50 / p99 (AOT) | 2.8 / 3.9 ms | 2.9 / 3.8 ms |
 | 1440p240: luma PSNR key / mean | 39.8 / 65.0 dB at 23.7 Mbps | 44.2 / 67.1 dB at 26.5 Mbps |
-| 4 concurrent 1440p240 sessions, worst p99 | 5.1 ms | 4.5 ms |
-| Allocations per frame (JIT / AOT) | 48 B / 552 B | 7.0 KB / 14.3 KB |
+| 4 concurrent 1440p240 sessions, worst p99 capture to output, aligned / staggered captures (JIT) | 8.7 / 5.6 ms | 5.2 / 4.2 ms |
+| The same under AOT | 8.7 / 5.8 ms | 9.7 / 6.0 ms, with a gen0 GC in every session |
+| 1440p240 unpaced throughput, 1 / 4 sessions (AOT) | 471 / 1,082 fps | 418 / 988 fps |
+| 4K60, 40 Mbps, 1 session: capture to output p50 | 7.0 ms | 4.2 ms (MF appears to split each frame across both engines, finding 13) |
+| Allocations per frame (JIT / AOT) | 0 B / 0 B | 7.0 KB / 14.3 KB |
+| Frames in flight | 1–4, through `Submit`/`Collect` | 1 as driven here (the transform is asynchronous, so more is possible) |
 | Loss recovery: re-reference | Last acknowledged frame (any of the last 4): 4.4 KB recovery frame, 65.6 dB immediately | LTR mark/use: 4.9 KB recovery frame, 65.6 dB immediately |
 | Loss recovery: key frame | Supported | 93.6 KB (≈4 frame budgets), 57 dB rising to 63 dB over several frames |
 | Loss recovery: intra refresh | Rejected (max duration 0) | Gradual intra refresh accepts only the value 1 (+4.5% bitrate); healing not observable with FFmpeg decoders, see below |
@@ -46,10 +50,12 @@ Same GPU, same synthetic desktop content, CBR, VBV 16 frames, one frame in fligh
 
 Takeaways:
 
-- Latency and compression are equivalent once both are configured properly; the hardware block is the same.
+- Single-session latency and compression are equivalent once both are configured properly; the hardware block is the same.
 - Loss recovery is equivalent too: D3D12 re-references any recent frame; MF does the same through LTR mark/use, as long as frames are marked periodically (every 8 frames here, 2 slots) and the feedback delay is shorter than the marking period times the slot count.
-- D3D12 wins on allocation-free operation, finer reference control (any of the last N frames, not only marked ones) and future tile streaming.
-- MF wins on simplicity and OS reach, so it is a credible fallback wherever D3D12 AV1 encode is missing.
+- D3D12 is now allocation-free under JIT and NativeAOT. MF allocates 7–14 KB per frame, and under AOT the resulting gen0 GCs push its 4-session p99 from 5.2 to 9.7 ms.
+- With several sessions on this NVIDIA GPU, MF encodes frames from different sessions at the same time. D3D12 does so only under sustained heavy load and otherwise runs them one after another (finding 13). MF therefore has the lower p99 when captures coincide, while D3D12 delivers more total throughput (1,082 vs 988 fps). Offsetting each session's capture phase is the D3D12 mitigation: two sessions half a frame apart never wait, and four staggered sessions reach 5.6 ms against MF's 4.2 ms.
+- D3D12 wins on allocation-free operation, total throughput, finer reference control (any of the last N frames, not only marked ones) and future tile streaming.
+- MF wins on simplicity, OS reach, concurrent sessions and 4K latency on NVIDIA. It is a credible fallback wherever D3D12 AV1 encode is missing, and the better choice for 4K or for several sessions whose captures cannot be offset.
 
 ### Loss recovery detail
 
@@ -78,6 +84,15 @@ The D3D12 stream is larger because its rate control spends more of the budget on
 9. **FFmpeg's AV1 decoders never present a frame whose references were lost.** libaom stops until the next key frame; the D3D11VA and CUDA paths keep running but repeat the last good frame, even with `-flags +output_corrupt`. "Recovery" in these tests therefore means the picture unfreezes, and gradual intra refresh cannot heal anything with these decoders because every later frame still depends on the lost one. Whether it helps depends on how the client's own decoder (MF or D3D12 decode) handles reference errors; test that in Phase 4.
 10. **The NVIDIA MFT supports LTR the way the H.264 documentation describes.** `LTRBufferControl = (1 << 16) | slots`, `MarkLTRFrame = slot` before the frame, and `UseLTRFrame = (1 << 16) | (1 << slot)`. The output sample's `MFSampleExtension_LongTermReferenceFrameInfo` reports the marked slot in its low bits.
 11. **`CODECAPI_AVEncVideoGradualIntraRefresh` is an on/off switch on the NVIDIA MFT.** It accepts only 1 (any other value returns `E_INVALIDARG`), so the refresh period is not configurable through MF.
+12. **Pipelining raises throughput, not latency.** With 2–3 frames in flight, one session's unpaced rate rises from 461 to 480 fps, because recording and header assembly overlap the GPU. Paced latency does not change: the CPU work per frame is small next to the ~2.3 ms the encode takes. Four 1440p240 sessions already keep the encoder at about 89% of its unpaced rate, so queueing on the encoder, not the CPU, sets multi-session latency. Depth 2 is the default; `Encode` remains the synchronous path.
+13. **NVIDIA's D3D12 encode uses its second engine only under sustained load; MF uses both all the time.** The GPU has two video encode engines, and D3D12 can use both: two unpaced sessions encode side by side (1.90 ms each, 91% overlap, 931 fps against 479 for one). At ordinary loads it does not. GPU timestamps around `EncodeFrame` show that when two paced 240 fps sessions capture together, both command lists start at once, but the second encode ends one full encode time (1.9 ms) after the first. The same happens with the second capture 0.25, 0.5, 1.0 or 1.5 ms later; only an offset of 2.08 ms (half a frame) removes the wait. The wait shrinks as load rises: 1.9, 1.0, 0.6 and 0 ms at 240, 300, 350 and 400 fps per session. Four aligned 1440p240 sessions therefore finish at 2.9 / 4.0 / 6.1 / 8.0 ms p50, while MF finishes 2–3 aligned sessions in about 2.8 ms each.
+    - Not the cause: CPU work (`Submit` takes 0.1 ms with three threads submitting at once), the wait method (spinning on the fence instead of an event changes nothing), queue priority (NORMAL and HIGH match; GLOBAL_REALTIME is refused without a privilege), and the device (a separate `ID3D12Device` per session through the Agility SDK factory behaves the same).
+    - One shared queue for all sessions is worse: encodes never overlap, and two paced 240 fps sessions fall behind (482 fps combined, 30 ms p99).
+    - Resolution: at 1080p the second session waits about 0.6 ms. At 4K one D3D12 frame takes 7.0 ms against MF's 4.2 ms, which suggests the NVIDIA MFT splits large frames across both engines, something D3D12 offers no control over.
+    - Hardware-accelerated GPU scheduling is on (`HwSchMode` 2); the per-engine utilization counters cannot tell the engines apart (they report identical values even for one session).
+    - Mitigation: give each session a different capture phase, at least one encode time apart (`--stagger` spreads them evenly). The capture scheduler, including virtual displays that may refresh in step, should do this when D3D12 hosts several sessions.
+14. **Pace with a high-resolution waitable timer, not `Sleep` or millisecond timeouts.** `Thread.Sleep(1)` and `WaitOne(ms)` can overshoot by a whole 15.6 ms timer tick: the old pacing loop reached 12–17 ms p99 capture to output while encode latency was 3.4 ms. `HighResolutionTimer` (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) brings it to 3.9 ms; the timer itself wakes about 0.3 ms (p50) after its deadline, which both backends' capture-to-output figures include. The capture loop should wait on capture events or on this timer; `D3D12Av1Encoder.WaitForOutput` takes a deadline and uses it.
+15. **First uses allocate, so warm-ups must cover every path.** Under NativeAOT, a `static readonly` field computed from `Stopwatch.Frequency` cost 40 B through its lazy class constructor the first time `LatencyHistogram.RecordTicks` ran. Under JIT, a thread's first `WaitForMultipleObjects` cost 48 B. Hot-path types avoid computed statics, and the harness warm-up runs a timed wait, an untimed wait and a timer wait before measuring.
 
 ## Reproducing
 
@@ -88,7 +103,11 @@ Quadrant.EncoderHarness encode --backend mf --size 2560x1440 --fps 240 --mbps 30
 Quadrant.EncoderHarness encode --size 1920x1080 --fps 60 --mbps 12 --frames 120 --unique 120 --drop 50 --recover-after 2 --out r.ivf --dump-source r.nv12
 Quadrant.EncoderHarness encode --backend mf --mf-recovery ltr --ltr 2 --ltr-interval 8 --size 1920x1080 --fps 60 --mbps 12 --frames 120 --unique 120 --drop 50 --recover-after 2 --out l.ivf --dump-source l.nv12
 Quadrant.EncoderHarness encode --size 2560x1440 --fps 240 --mbps 30 --frames 960 --realtime --sessions 4
+Quadrant.EncoderHarness encode --size 2560x1440 --fps 240 --mbps 30 --frames 960 --realtime --sessions 4 --stagger
+Quadrant.EncoderHarness encode --pipeline 1 --size 2560x1440 --fps 240 --mbps 30 --frames 1200
 ```
+
+`--pipeline N` sets the D3D12 frames in flight (default 2). Allocation figures come from `GC.GetAllocatedBytesForCurrentThread` over the measured loop; the AOT numbers are from `dotnet publish tools/Quadrant.EncoderHarness -c Release`.
 
 PSNR against a `--dump-source` file must tag both inputs as limited-range BT.709 and give the raw input the stream's frame rate, or ffmpeg mispairs frames and converts ranges. ffmpeg also repeats the last frame of a shorter input, so check the dump is complete (1440p dumps are about 5.5 MB per frame):
 
@@ -100,5 +119,5 @@ ffmpeg -hwaccel d3d11va -i r.ivf -f rawvideo -pix_fmt nv12 -s 1920x1080 -framera
 
 - Run the harness on AMD (RDNA3/4), Intel (Arc/Xe2) and Snapdragon X, with both backends.
 - Check how the client decoder (MF D3D11 AV1 decoder, D3D12 video decode) behaves after a lost reference: freeze, conceal or decode through. That decides whether intra refresh is useful at all.
-- Remove the AOT per-frame allocations (raw vtable calls for `EncodeFrame`, `ResourceBarrier`, `ExecuteCommandLists`).
-- Pipeline frames (encode N+1 while N resolves) to cut effective latency under multiple sessions.
+- Check multi-session dispatch and 4K latency on AMD and Intel, and on newer NVIDIA drivers (finding 13). Compare against the NVENC API directly, which may expose split-frame encoding and engine choice that D3D12 hides.
+- Decide how the host assigns capture phases to sessions, and whether 4K or multi-session hosts default to MF on NVIDIA.

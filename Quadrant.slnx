@@ -11,5 +11,6 @@
   <Folder Name="/tests/">
     <Project Path="tests/Quadrant.Codec.Tests/Quadrant.Codec.Tests.csproj" />
     <Project Path="tests/Quadrant.Core.Tests/Quadrant.Core.Tests.csproj" />
+    <Project Path="tests/Quadrant.Interop.Tests/Quadrant.Interop.Tests.csproj" />
   </Folder>
 </Solution>

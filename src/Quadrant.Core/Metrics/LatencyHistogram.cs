@@ -15,8 +15,8 @@ public sealed class LatencyHistogram
     private const int SubBucketCount = 1 << SubBucketBits;
     private const int OverflowBucket = SubBucketCount * (22 - SubBucketBits + 1);
 
-    private static readonly double MicrosecondsPerTick = 1_000_000.0 / Stopwatch.Frequency;
-
+    // An instance field: a static one would run a lazy class constructor, which allocates under NativeAOT, on the first record.
+    private readonly double _microsecondsPerTick = 1_000_000.0 / Stopwatch.Frequency;
     private readonly long[] _buckets = new long[OverflowBucket + 1];
     private long _count;
     private long _sumMicroseconds;
@@ -28,7 +28,7 @@ public sealed class LatencyHistogram
 
     public long MaxObservedMicroseconds => _maxMicroseconds;
 
-    public void RecordTicks(long stopwatchTicks) => RecordMicroseconds((long)(stopwatchTicks * MicrosecondsPerTick));
+    public void RecordTicks(long stopwatchTicks) => RecordMicroseconds((long)(stopwatchTicks * _microsecondsPerTick));
 
     public void RecordMicroseconds(long microseconds)
     {

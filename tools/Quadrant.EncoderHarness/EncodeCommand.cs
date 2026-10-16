@@ -36,6 +36,7 @@ internal static class EncodeCommand
         public int Adapter = -1;
         public bool Realtime;
         public bool Stress;
+        public bool Stagger;
         public bool Debug;
         public string? Output;
         public string? SourceDump;
@@ -43,6 +44,7 @@ internal static class EncodeCommand
         public string MfRecovery = "keyframe";
         public int Ltr;
         public int LtrInterval = 8;
+        public int Pipeline = 2;
     }
 
     public static int Run(ReadOnlySpan<string> args)
@@ -102,6 +104,7 @@ internal static class EncodeCommand
             IntraRefreshFrames = s.Backend == "mf" && s.MfRecovery == "gir" ? 0 : s.IntraRefresh,
             LtrFrames = s.Backend == "mf" && s.MfRecovery == "ltr" ? Math.Max(s.Ltr, 2) : s.Ltr,
             LtrMarkInterval = s.LtrInterval,
+            PipelineDepth = s.Pipeline,
         };
 
         Console.WriteLine($"Preparing {s.Sessions} session(s) with {s.UniqueFrames} {(s.Stress ? "stress" : "desktop")} {s.Width}x{s.Height} frames each...");
@@ -141,7 +144,8 @@ internal static class EncodeCommand
             {
                 var worstP99 = sessions.Max(x => x.Gpu.PercentileMicroseconds(99));
                 var totalFps = sessions.Sum(x => s.Frames / x.Elapsed.TotalSeconds);
-                Console.WriteLine($"All sessions: {totalFps:F0} fps combined, worst p99 encode latency {worstP99} us");
+                var captureP99 = s.Realtime ? $", worst p99 capture to output {sessions.Max(x => x.CaptureToOutput.PercentileMicroseconds(99))} us" : "";
+                Console.WriteLine($"All sessions: {totalFps:F0} fps combined, worst p99 encode latency {worstP99} us{captureP99}");
             }
 
             return 0;
@@ -193,6 +197,9 @@ internal static class EncodeCommand
 
         public LatencyHistogram Assemble { get; } = new();
 
+        /// <summary>From the time a paced frame is due (its capture time) until its temporal unit is assembled.</summary>
+        public LatencyHistogram CaptureToOutput { get; } = new();
+
         public TimeSpan Elapsed { get; private set; }
 
         public void Run(Barrier? barrier)
@@ -200,36 +207,73 @@ internal static class EncodeCommand
             using var ivf = _output is null ? null : new IvfWriter(File.Create(_output), (ushort)_s.Width, (ushort)_s.Height, 1, _s.Fps);
             var period = Stopwatch.Frequency / (double)_s.Fps;
 
-            // One warm-up frame keeps first-use costs (shader caches, page faults) out of the measurements.
-            Encoder.Encode(0, forceKeyFrame: true);
+            // One warm-up frame keeps first-use costs (shader caches, page faults, the thread's first timed waits) out of
+            // the measurements, so it goes through every wait the loop uses.
+            using var timer = new HighResolutionTimer();
+            Encoder.Submit(0, forceKeyFrame: true);
+            Encoder.WaitForOutput(Stopwatch.GetTimestamp() + (Stopwatch.Frequency / 1000));
+            Encoder.WaitForOutput(long.MaxValue);
+            Encoder.Collect();
+            timer.WaitUntil(Stopwatch.GetTimestamp() + (Stopwatch.Frequency / 10_000));
 
             using var mmcss = MmcssScope.Enter("Games");
             barrier?.SignalAndWait();
             var gc = new GcMonitor();
-            var start = Stopwatch.GetTimestamp();
+            // Staggered sessions capture at evenly spread phases of the frame period instead of all at once.
+            var start = Stopwatch.GetTimestamp() + (_s.Stagger ? (long)(_index * period / _s.Sessions) : 0);
+            var depth = Encoder.PipelineDepth;
+            var firstFrame = -1L;
             var lastGoodBeforeDrop = -1L;
-            for (var i = 0; i < _s.Frames; i++)
+            var submitted = 0;
+            var collected = 0;
+            while (collected < _s.Frames)
             {
-                if (_s.Realtime)
-                    WaitUntil(start + (long)(i * period));
+                var inFlight = submitted - collected;
+                var canSubmit = submitted < _s.Frames && inFlight < depth;
+                var due = start + (long)(submitted * period);
+                if (canSubmit && (!_s.Realtime || Stopwatch.GetTimestamp() >= due))
+                {
+                    var i = submitted++;
 
-                // Loss feedback reaches the encoder RecoverAfter frames after the drop (about one round trip).
-                // Backends that cannot re-reference an older frame recover with a key frame instead.
-                var recover = _s.Drop >= 0 && _s.RecoverAfter >= 0 && i == _s.Drop + _s.RecoverAfter;
-                var forceKeyFrame = i == 0 || (recover && !Encoder.RecoverFrom(lastGoodBeforeDrop));
-                var frame = Encoder.Encode(i % _inputCount, forceKeyFrame);
+                    // Loss feedback reaches the encoder RecoverAfter frames after the drop (about one round trip).
+                    // Backends that cannot re-reference an older frame recover with a key frame instead.
+                    var recover = _s.Drop >= 0 && _s.RecoverAfter >= 0 && i == _s.Drop + _s.RecoverAfter;
+                    var forceKeyFrame = i == 0 || (recover && !Encoder.RecoverFrom(lastGoodBeforeDrop));
+                    var frameNumber = Encoder.Submit(i % _inputCount, forceKeyFrame);
+                    if (i == 0)
+                        firstFrame = frameNumber;
+                    if (i == _s.Drop - 1)
+                        lastGoodBeforeDrop = frameNumber;
+                    continue;
+                }
+
+                if (inFlight == 0)
+                {
+                    timer.WaitUntil(due);
+                    continue;
+                }
+
+                // Collect the oldest frame as soon as it completes, waking in time to submit the next one when it is due.
+                if (!Encoder.WaitForOutput(_s.Realtime && canSubmit ? due : long.MaxValue))
+                    continue;
+
+                var frame = Encoder.Collect();
+                var output = Stopwatch.GetTimestamp();
+                var index = (int)(frame.FrameNumber - firstFrame);
+                collected++;
                 Gpu.RecordTicks(frame.GpuTicks);
                 Assemble.RecordTicks(frame.AssembleTicks);
-                _sizes[i] = frame.Length;
-                if (i == _s.Drop - 1)
-                    lastGoodBeforeDrop = frame.FrameNumber;
+                if (_s.Realtime)
+                    CaptureToOutput.RecordTicks(output - (start + (long)(index * period)));
+
+                _sizes[index] = frame.Length;
                 _totalBytes += frame.Length;
                 if (frame.IsKeyFrame)
                     _keyFrameBytes = frame.Length;
 
                 // A dropped frame never reaches the decoder, as if its packets were lost.
-                if (i != _s.Drop || _s.KeepDropped)
-                    ivf?.WriteFrame(Encoder.EncodedData, (ulong)i);
+                if (index != _s.Drop || _s.KeepDropped)
+                    ivf?.WriteFrame(Encoder.EncodedData, (ulong)index);
             }
 
             Elapsed = Stopwatch.GetElapsedTime(start);
@@ -248,9 +292,11 @@ internal static class EncodeCommand
             Console.WriteLine($"{prefix}Frames: {_s.Frames} in {Elapsed.TotalSeconds:F2} s ({_s.Frames / Elapsed.TotalSeconds:F0} fps{(_s.Realtime ? ", paced" : ", unpaced")})");
             Console.WriteLine($"{prefix}Encode latency (submit to output), us: p50 {Gpu.PercentileMicroseconds(50)}  p95 {Gpu.PercentileMicroseconds(95)}  p99 {Gpu.PercentileMicroseconds(99)}  max {Gpu.MaxObservedMicroseconds}");
             Console.WriteLine($"{prefix}Header assembly, us: p50 {Assemble.PercentileMicroseconds(50)}  p99 {Assemble.PercentileMicroseconds(99)}  max {Assemble.MaxObservedMicroseconds}");
+            if (_s.Realtime)
+                Console.WriteLine($"{prefix}Capture to output, us: p50 {CaptureToOutput.PercentileMicroseconds(50)}  p95 {CaptureToOutput.PercentileMicroseconds(95)}  p99 {CaptureToOutput.PercentileMicroseconds(99)}  max {CaptureToOutput.MaxObservedMicroseconds}");
             Console.WriteLine($"{prefix}Bitrate: {actualMbps:F2} Mbps actual vs {_s.Mbps:F2} target ({(actualMbps / _s.Mbps - 1) * 100:+0.0;-0.0}%)");
             Console.WriteLine($"{prefix}Frame size, KiB: p50 {sizes[sizes.Length / 2] / 1024.0:F1}  p99 {sizes[(int)(sizes.Length * 0.99)] / 1024.0:F1}  max {sizes[^1] / 1024.0:F1}  budget {budgetBytes / 1024:F1}  key {_keyFrameBytes / 1024.0:F1}");
-            Console.WriteLine($"{prefix}GC during loop: {_gen0} gen0 collections, {_allocated / (double)_s.Frames:F0} bytes allocated per frame");
+            Console.WriteLine($"{prefix}GC during loop: {_gen0} gen0 collections, {_allocated / (double)_s.Frames:F0} bytes allocated per frame ({_allocated} in total)");
             if (Encoder.RunNotes is { } notes)
                 Console.WriteLine($"{prefix}{notes}");
             if (_output is not null)
@@ -273,27 +319,12 @@ internal static class EncodeCommand
         public void Dispose() => Encoder?.Dispose();
     }
 
-    private static void WaitUntil(long timestamp)
-    {
-        while (true)
-        {
-            var remaining = timestamp - Stopwatch.GetTimestamp();
-            if (remaining <= 0)
-                return;
-
-            if (remaining > Stopwatch.Frequency / 500)
-                Thread.Sleep(1);
-            else
-                Thread.SpinWait(64);
-        }
-    }
-
     private static bool Has(D3D12_VIDEO_ENCODER_SUPPORT_FLAGS flags, D3D12_VIDEO_ENCODER_SUPPORT_FLAGS flag) => (flags & flag) != 0;
 
     private static bool TryParse(ReadOnlySpan<string> args, out Settings settings)
     {
         const string usage = "Options: --size WxH --fps N --mbps N --frames N --unique N --tiles CxR --vbv N --max-frame N --vbv-initial F --initial-qp N --intra-refresh N " +
-                             "--sessions N --drop N --recover-after N --keep-dropped --adapter N --backend d3d12|mf --mf-recovery keyframe|ltr|gir --ltr N --ltr-interval N --out file.ivf --dump-source file.nv12 --realtime --stress --debug";
+                             "--sessions N --drop N --recover-after N --keep-dropped --adapter N --backend d3d12|mf --mf-recovery keyframe|ltr|gir --ltr N --ltr-interval N --pipeline N --out file.ivf --dump-source file.nv12 --realtime --stagger --stress --debug";
 
         settings = new Settings();
         for (var i = 0; i < args.Length; i++)
@@ -303,6 +334,7 @@ internal static class EncodeCommand
             {
                 case "--realtime": settings.Realtime = true; continue;
                 case "--stress": settings.Stress = true; continue;
+                case "--stagger": settings.Stagger = true; continue;
                 case "--debug": settings.Debug = true; continue;
                 case "--keep-dropped": settings.KeepDropped = true; continue;
             }
@@ -345,6 +377,7 @@ internal static class EncodeCommand
                 case "--mf-recovery": settings.MfRecovery = value; break;
                 case "--ltr": settings.Ltr = int.Parse(value, inv); break;
                 case "--ltr-interval": settings.LtrInterval = int.Parse(value, inv); break;
+                case "--pipeline": settings.Pipeline = int.Parse(value, inv); break;
                 case "--dump-source": settings.SourceDump = value; break;
                 default:
                     Console.Error.WriteLine($"Unknown option {name}. {usage}");
