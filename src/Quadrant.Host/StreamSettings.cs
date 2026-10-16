@@ -1,0 +1,54 @@
+namespace Quadrant.Host;
+
+/// <summary>Encoder and pacing settings for one monitor's stream.</summary>
+public sealed record StreamSettings
+{
+    public required long BitrateBps { get; init; }
+
+    /// <summary>Frame rate the rate control budgets for; 0 uses the monitor's refresh rate.</summary>
+    public uint FrameRate { get; init; }
+
+    /// <summary>Frames in flight between capture and output (1..4).</summary>
+    public int PipelineDepth { get; init; } = 2;
+
+    public uint TileColumns { get; init; } = 1;
+
+    public uint TileRows { get; init; } = 1;
+
+    public double VbvFrames { get; init; } = 16;
+
+    /// <summary>The stream stops by itself after this many frames; 0 runs until <see cref="StreamPipeline.Stop"/>.</summary>
+    public long MaxFrames { get; init; }
+}
+
+/// <summary>One encoded temporal unit with the timings of its trip through the pipeline (Stopwatch timestamps and ticks).</summary>
+/// <param name="Index">Frame number within the stream, from 0.</param>
+/// <param name="PresentTimestamp">When the desktop image was presented (DXGI LastPresentTime).</param>
+/// <param name="AcquiredTimestamp">When DDA handed the image over.</param>
+/// <param name="OutputTimestamp">When the temporal unit was assembled.</param>
+/// <param name="ConvertTicks">GPU time of the BGRA to NV12 conversion, or -1 if not available.</param>
+/// <param name="EncodeTicks">Submission to completed encode, including time queued behind earlier frames.</param>
+/// <param name="MissedPresents">Presents folded into this image since the previous one.</param>
+/// <param name="InputTexture">The NV12 texture the frame was encoded from (an ID3D12Resource pointer), valid during the callback.</param>
+public readonly record struct StreamFrame(
+    long Index,
+    bool IsKeyFrame,
+    int Length,
+    long PresentTimestamp,
+    long AcquiredTimestamp,
+    long OutputTimestamp,
+    long ConvertTicks,
+    long EncodeTicks,
+    long AssembleTicks,
+    uint MissedPresents,
+    nint InputTexture);
+
+/// <summary>Receives a stream's encoded frames.</summary>
+public interface IStreamSink
+{
+    /// <summary>
+    /// Called on the stream's output thread for every temporal unit, in order. The span is only valid during the call,
+    /// and the next frame waits until the call returns, so hand the data off quickly and do not allocate.
+    /// </summary>
+    void OnFrame(in StreamFrame frame, ReadOnlySpan<byte> temporalUnit);
+}

@@ -122,6 +122,12 @@ public sealed unsafe class DdaCapture : IDisposable
 
     public double RefreshRate { get; }
 
+    /// <summary>Presented images skipped because nothing on the output changed.</summary>
+    public long UnchangedImages { get; private set; }
+
+    /// <summary>True once the output came back from a lost duplication at another size; recreate the capture to continue.</summary>
+    public bool SizeChanged { get; private set; }
+
     /// <summary>ID3D12Resource pointers of the shared B8G8R8A8_UNORM textures, in the COMMON state.</summary>
     public ReadOnlySpan<nint> Textures => _texturePtrs;
 
@@ -137,15 +143,32 @@ public sealed unsafe class DdaCapture : IDisposable
 
     /// <summary>
     /// Waits up to <paramref name="timeoutMilliseconds"/> for a new desktop image and starts copying it into the next
-    /// shared texture. Returns false on a timeout, when only the pointer changed, or after the duplication was lost (it
-    /// is reopened on the next call, for example after a mode change or a switch to the secure desktop).
+    /// shared texture. Returns false on a timeout, when only the pointer or nothing at all changed, or after the duplication was lost (it
+    /// is reopened on the next call, for example after a switch to the secure desktop), and from then on if the output
+    /// came back at another size (<see cref="SizeChanged"/>).
     /// </summary>
     public bool TryAcquire(uint timeoutMilliseconds, out CapturedFrame frame)
     {
         frame = default;
-        // Reopening fails while the output is unavailable, for example on the secure desktop or during a mode change.
-        if (_duplicationPtr == 0 && OpenDuplication().IsError)
+        if (SizeChanged)
             return false;
+
+        // Reopening fails while the output is unavailable, for example on the secure desktop or during a mode change.
+        if (_duplicationPtr == 0)
+        {
+            if (OpenDuplication().IsError)
+            {
+                Thread.Sleep((int)Math.Min(timeoutMilliseconds, 100));
+                return false;
+            }
+
+            _duplication!.Object.GetDesc(out var desc);
+            if (desc.ModeDesc.Width != Width || desc.ModeDesc.Height != Height)
+            {
+                SizeChanged = true;
+                return false;
+            }
+        }
 
         DXGI_OUTDUPL_FRAME_INFO info;
         nint resource;
@@ -165,6 +188,13 @@ public sealed unsafe class DdaCapture : IDisposable
         {
             if (info.LastPresentTime == 0)
                 return false;
+
+            // DWM presents every output on each composition; an image without dirty or move rectangles is unchanged.
+            if (info.TotalMetadataBufferSize == 0)
+            {
+                UnchangedImages++;
+                return false;
+            }
 
             ComInterop.QueryInterface(resource, Texture2DIid, out var texture).ThrowOnError();
             var slot = _next;

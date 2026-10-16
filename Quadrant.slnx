@@ -5,6 +5,9 @@
     <Project Path="src/Quadrant.Gpu/Quadrant.Gpu.csproj" />
     <Project Path="src/Quadrant.Capture/Quadrant.Capture.csproj" />
     <Project Path="src/Quadrant.Codec/Quadrant.Codec.csproj" />
+    <Project Path="src/Quadrant.Host/Quadrant.Host.csproj" />
+    <Project Path="src/Quadrant.Host.Agent/Quadrant.Host.Agent.csproj" />
+    <Project Path="src/Quadrant.Host.Service/Quadrant.Host.Service.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/Quadrant.EncoderHarness/Quadrant.EncoderHarness.csproj" />
@@ -13,6 +16,7 @@
     <Project Path="tests/Quadrant.Codec.Tests/Quadrant.Codec.Tests.csproj" />
     <Project Path="tests/Quadrant.Core.Tests/Quadrant.Core.Tests.csproj" />
     <Project Path="tests/Quadrant.Gpu.Tests/Quadrant.Gpu.Tests.csproj" />
+    <Project Path="tests/Quadrant.Host.Tests/Quadrant.Host.Tests.csproj" />
     <Project Path="tests/Quadrant.Interop.Tests/Quadrant.Interop.Tests.csproj" />
   </Folder>
 </Solution>

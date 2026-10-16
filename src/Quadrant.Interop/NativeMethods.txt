@@ -7,3 +7,14 @@ WaitForSingleObject
 CloseHandle
 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 SYNCHRONIZATION_ACCESS_RIGHTS
+WTSGetActiveConsoleSessionId
+ProcessIdToSessionId
+OpenProcessToken
+DuplicateTokenEx
+SetTokenInformation
+CreateProcessAsUser
+GetCurrentProcess
+TOKEN_ACCESS_MASK
+STARTUPINFOW
+PROCESS_INFORMATION
+PROCESS_CREATION_FLAGS
