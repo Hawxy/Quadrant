@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\Quadrant.Core\Quadrant.Core.csproj" />
+    <ProjectReference Include="..\Quadrant.Interop\Quadrant.Interop.csproj" />
+  </ItemGroup>
+</Project>

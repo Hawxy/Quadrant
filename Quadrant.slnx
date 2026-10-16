@@ -1,0 +1,18 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="ARM64" />
+  </Configurations>
+  <Folder Name="/src/">
+    <Project Path="src/Quadrant.Core/Quadrant.Core.csproj" />
+    <Project Path="src/Quadrant.Interop/Quadrant.Interop.csproj" />
+    <Project Path="src/Quadrant.Gpu/Quadrant.Gpu.csproj" />
+    <Project Path="src/Quadrant.Codec/Quadrant.Codec.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/Quadrant.EncoderHarness/Quadrant.EncoderHarness.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Quadrant.Core.Tests/Quadrant.Core.Tests.csproj" />
+  </Folder>
+</Solution>
