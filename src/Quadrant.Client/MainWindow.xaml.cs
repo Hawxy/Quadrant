@@ -52,7 +52,6 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
-        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
         var scale = Win32.Scale(Win32Interop.GetWindowFromWindowId(AppWindow.Id));
         AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(1100 * scale), (int)(760 * scale)));
         if (AppWindow.Presenter is OverlappedPresenter presenter)
@@ -293,7 +292,8 @@ public sealed partial class MainWindow : Window
         menu.ShowAt((FrameworkElement)sender);
     }
 
-    private static HostEntry? Entry(object sender) => (sender as FrameworkElement)?.DataContext as HostEntry;
+    /// <summary>ItemsRepeater sets no DataContext for an x:Bind template, so each card's controls carry their entry in Tag.</summary>
+    private static HostEntry? Entry(object sender) => (sender as FrameworkElement)?.Tag as HostEntry;
 
     /// <summary>A paired host found on the network is reached at its current address, which may have changed.</summary>
     private void Connect(HostEntry entry) => _ = ConnectAsync(entry.Address, entry.Name, rememberAs: entry.Recent?.Address);

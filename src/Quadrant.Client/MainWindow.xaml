@@ -133,7 +133,7 @@
                                 </ItemsRepeater.Layout>
                                 <ItemsRepeater.ItemTemplate>
                                     <DataTemplate x:DataType="local:HostEntry">
-                                        <Border Style="{StaticResource CardStyle}" DoubleTapped="OnCardDoubleTapped">
+                                        <Border Style="{StaticResource CardStyle}" Tag="{x:Bind}" DoubleTapped="OnCardDoubleTapped">
                                             <Grid RowSpacing="14">
                                                 <Grid.RowDefinitions>
                                                     <RowDefinition Height="Auto" />
@@ -161,8 +161,8 @@
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
-                                                    <Button HorizontalAlignment="Stretch" Content="{x:Bind ActionText}" IsEnabled="{x:Bind CanConnect}" Style="{StaticResource AccentButtonStyle}" Click="OnCardConnectClick" />
-                                                    <Button Grid.Column="1" AutomationProperties.Name="More options" ToolTipService.ToolTip="More options" Click="OnCardMoreClick">
+                                                    <Button HorizontalAlignment="Stretch" Content="{x:Bind ActionText}" IsEnabled="{x:Bind CanConnect}" Style="{StaticResource AccentButtonStyle}" Tag="{x:Bind}" Click="OnCardConnectClick" />
+                                                    <Button Grid.Column="1" Tag="{x:Bind}" AutomationProperties.Name="More options" ToolTipService.ToolTip="More options" Click="OnCardMoreClick">
                                                         <FontIcon Glyph="&#xE712;" FontSize="16" />
                                                     </Button>
                                                 </Grid>
