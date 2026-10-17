@@ -48,6 +48,8 @@ internal static class EncodeCommand
         public int Ltr;
         public int LtrInterval = 8;
         public int Pipeline = 2;
+        public Av1RateControl? RateControl;
+        public uint? Speed;
     }
 
     public static int Run(ReadOnlySpan<string> args)
@@ -111,6 +113,8 @@ internal static class EncodeCommand
             LtrFrames = s.Backend == "mf" && s.MfRecovery == "ltr" ? Math.Max(s.Ltr, 2) : s.Ltr,
             LtrMarkInterval = s.LtrInterval,
             PipelineDepth = s.Pipeline,
+            RateControl = s.RateControl ?? Av1RateControl.DriverCbr,
+            QualityVsSpeed = s.Speed,
         };
 
         Console.WriteLine($"Preparing {s.Sessions} session(s) with {s.UniqueFrames} {(s.Stress ? "stress" : "desktop")} {s.Width}x{s.Height} frames each...");
@@ -330,7 +334,7 @@ internal static class EncodeCommand
     private static bool TryParse(ReadOnlySpan<string> args, out Settings settings)
     {
         const string usage = "Options: --size WxH --fps N --mbps N --frames N --unique N --tiles CxR --vbv N --max-frame N --vbv-initial F --initial-qp N --intra-refresh N " +
-                             "--sessions N --drop N --recover-after N --keep-dropped --adapter N --backend d3d12|mf --mf-recovery keyframe|ltr|gir --ltr N --ltr-interval N --pipeline N --source synthetic|dda --display N --out file.ivf --dump-source file.nv12 --realtime --stagger --stress --debug";
+                             "--sessions N --drop N --recover-after N --keep-dropped --adapter N --backend d3d12|mf --mf-recovery keyframe|ltr|gir --ltr N --ltr-interval N --pipeline N --rc driver|qp --speed N --source synthetic|dda --display N --out file.ivf --dump-source file.nv12 --realtime --stagger --stress --debug";
 
         settings = new Settings();
         for (var i = 0; i < args.Length; i++)
@@ -387,6 +391,8 @@ internal static class EncodeCommand
                 case "--ltr-interval": settings.LtrInterval = int.Parse(value, inv); break;
                 case "--pipeline": settings.Pipeline = int.Parse(value, inv); break;
                 case "--dump-source": settings.SourceDump = value; break;
+                case "--rc" when value is "driver" or "qp": settings.RateControl = value == "qp" ? Av1RateControl.PerFrameQp : Av1RateControl.DriverCbr; break;
+                case "--speed": settings.Speed = uint.Parse(value, inv); break;
                 default:
                     Console.Error.WriteLine($"Unknown option {name}. {usage}");
                     return false;

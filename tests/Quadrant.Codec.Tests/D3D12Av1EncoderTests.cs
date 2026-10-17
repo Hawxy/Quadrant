@@ -78,6 +78,42 @@ public class D3D12Av1EncoderTests
     }
 
     [Test]
+    public async Task Per_frame_qp_keeps_detailed_frames_near_the_budget_and_follows_a_bitrate_change()
+    {
+        using var gpu = TestGpu.Open();
+        var inputs = gpu.CreateDetailedInputs(16);
+        try
+        {
+            using var encoder = gpu.CreateEncoder(depth: 2, rateControl: Av1RateControl.PerFrameQp, bitrateBps: 16_000_000);
+            var sizes = new List<int>();
+            for (var i = 0; i < 240; i++)
+            {
+                if (i == 120)
+                    encoder.SetBitrate(8_000_000);
+
+                if (encoder.FramesInFlight == encoder.PipelineDepth)
+                    sizes.Add(encoder.Collect().Length);
+
+                encoder.Submit(ComInterop.InterfacePointer(inputs[i % inputs.Length]), forceKeyFrame: i == 0);
+            }
+
+            while (encoder.FramesInFlight > 0)
+                sizes.Add(encoder.Collect().Length);
+
+            // Budgets at 60 fps: 16 Mbps is 33,333 bytes a frame, 8 Mbps half that. Each half settles after 60 frames.
+            var full = sizes.Skip(60).Take(60).Average() / 33_333.0;
+            var half = sizes.Skip(180).Average() / 16_667.0;
+            await Assert.That(full).IsBetween(0.7, 1.3).Because($"frames averaged {full:F2} budgets at 16 Mbps");
+            await Assert.That(half).IsBetween(0.7, 1.3).Because($"frames averaged {half:F2} budgets at 8 Mbps");
+        }
+        finally
+        {
+            foreach (var input in inputs)
+                input.Dispose();
+        }
+    }
+
+    [Test]
     public async Task Steady_state_encoding_does_not_allocate()
     {
         using var gpu = TestGpu.Open();

@@ -71,6 +71,7 @@ public sealed class StreamPipeline : IDisposable
             }
 
             _converter = new Nv12Converter(device, _capture.Width, _capture.Height, _capture.Textures, _targetPtrs, ring);
+            var intel = adapter.Vendor == GpuVendor.Intel;
             _encoder = new D3D12Av1Encoder(device, new Av1EncoderOptions
             {
                 Width = _capture.Width,
@@ -82,6 +83,8 @@ public sealed class StreamPipeline : IDisposable
                 TileRows = settings.TileRows,
                 PipelineDepth = settings.PipelineDepth,
                 ReferenceFrames = settings.ReferenceFrames,
+                RateControl = settings.RateControl ?? (intel ? Av1RateControl.PerFrameQp : Av1RateControl.DriverCbr),
+                QualityVsSpeed = settings.QualityVsSpeed ?? (intel ? 0u : null),
             });
         }
         catch

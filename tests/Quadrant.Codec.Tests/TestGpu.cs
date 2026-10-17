@@ -64,13 +64,42 @@ internal sealed class TestGpu : IDisposable
         return gpu;
     }
 
-    public D3D12Av1Encoder CreateEncoder(int depth, int referenceFrames = 4) => new(_device.Object, new Av1EncoderOptions
+    /// <summary>
+    /// Scattered dark dots on a light background, placed afresh in every frame, so no frame predicts well from another.
+    /// The caller disposes the textures.
+    /// </summary>
+    public IComObject<ID3D12Resource>[] CreateDetailedInputs(int count)
+    {
+        using var uploader = new Nv12Uploader(_device.Object, Width, Height);
+        var luma = new byte[Width * Height];
+        var chroma = new byte[Width * Height / 2];
+        chroma.AsSpan().Fill(128);
+        var textures = new IComObject<ID3D12Resource>[count];
+        for (var i = 0; i < count; i++)
+        {
+            for (var y = 0; y < Height; y++)
+            {
+                for (var x = 0; x < Width; x++)
+                {
+                    var hash = (((uint)x * 2654435761u) ^ ((uint)y * 2246822519u) ^ ((uint)i * 3266489917u)) * 668265263u;
+                    luma[(y * Width) + x] = (hash >> 27) == 0 ? (byte)40 : (byte)230;
+                }
+            }
+
+            textures[i] = uploader.CreateTexture(luma, chroma);
+        }
+
+        return textures;
+    }
+
+    public D3D12Av1Encoder CreateEncoder(int depth, int referenceFrames = 4, Av1RateControl rateControl = Av1RateControl.DriverCbr, long bitrateBps = 8_000_000) => new(_device.Object, new Av1EncoderOptions
     {
         Width = Width,
         Height = Height,
-        BitrateBps = 8_000_000,
+        BitrateBps = bitrateBps,
         PipelineDepth = depth,
         ReferenceFrames = referenceFrames,
+        RateControl = rateControl,
     });
 
     /// <summary>Encodes every input, either one at a time or keeping the pipeline full; the first frames are key frames.</summary>

@@ -58,7 +58,28 @@ public sealed record Av1EncoderOptions
     /// <summary>Frames that can be in flight at once (1..4); each has its own command allocator and output buffers.</summary>
     public int PipelineDepth { get; init; } = 2;
 
+    public Av1RateControl RateControl { get; init; }
+
+    /// <summary>
+    /// The driver's encode speed setting, or null for its default. Intel drivers encode fastest at 0, about a third
+    /// faster than their default for about a fifth more bits at the same quantizer.
+    /// </summary>
+    public uint? QualityVsSpeed { get; init; }
+
     public double FrameRate => (double)FrameRateNumerator / FrameRateDenominator;
+}
+
+public enum Av1RateControl
+{
+    /// <summary>The driver's CBR, bounded by the VBV and frame size options.</summary>
+    DriverCbr,
+
+    /// <summary>
+    /// The encoder picks each frame's quantizer from recent frame sizes. For drivers whose rate control ignores bitrate
+    /// changes and size limits and pads static frames to the budget (Intel), which also starves small changes such as
+    /// typing of quality. The VBV and frame size options do not apply.
+    /// </summary>
+    PerFrameQp,
 }
 
 /// <param name="FrameNumber">Sequence number of this frame since the encoder was created.</param>
@@ -89,6 +110,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     private readonly Av1EncoderOptions _options;
     private readonly Av1EncoderCapabilities _caps;
     private readonly NativeState* _state;
+    private readonly Av1QpController? _qp;
     private readonly D3D12Queue _queue;
     private readonly IComObject<ID3D12VideoEncoder> _encoder;
     private readonly IComObject<ID3D12VideoEncoderHeap> _heap;
@@ -138,7 +160,8 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
             throw new ArgumentException($"Pipeline depth must be between 1 and {MaxPipelineDepth}.", nameof(options));
 
         _options = options;
-        _vbvEnabled = options.VbvFrames > 0;
+        _qp = options.RateControl == Av1RateControl.PerFrameQp ? new Av1QpController(options.BitrateBps, options.FrameRate) : null;
+        _vbvEnabled = _qp is null && options.VbvFrames > 0;
         _dpb = new DpbTexture[options.ReferenceFrames + 1];
         _listed = new int[options.ReferenceFrames];
         _listPosition = new int[_dpb.Length];
@@ -165,6 +188,17 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
             _state->Gop = new D3D12_VIDEO_ENCODER_AV1_SEQUENCE_STRUCTURE { IntraDistance = 0, InterFramePeriod = 1 };
             _state->Resolution = new D3D12_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC { Width = options.Width, Height = options.Height };
             SetRateControl(options.BitrateBps);
+            if (_qp is not null)
+            {
+                var qp = _qp.Next(keyFrame: true);
+                _state->Cqp = new D3D12_VIDEO_ENCODER_RATE_CONTROL_CQP1
+                {
+                    ConstantQP_FullIntracodedFrame = qp,
+                    ConstantQP_InterPredictedFrame_PrevRefOnly = qp,
+                    ConstantQP_InterPredictedFrame_BiDirectionalRef = qp,
+                    QualityVsSpeed = options.QualityVsSpeed ?? 0,
+                };
+            }
 
             _layoutMode = options.TileColumns * options.TileRows == 1
                 ? D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE.D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_FULL_FRAME
@@ -250,10 +284,15 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     /// <summary>Frames submitted and not yet collected.</summary>
     public int FramesInFlight => Volatile.Read(ref _inFlight);
 
-    /// <summary>Changes the CBR target from the next frame, without resetting the encoder.</summary>
+    /// <summary>Changes the target bitrate from the next frame, without resetting the encoder.</summary>
     public void SetBitrate(long bitrateBps)
     {
         SetRateControl(bitrateBps);
+        if (_qp is not null)
+        {
+            _qp.SetBitrate(bitrateBps);
+            return;
+        }
 
         // The first frame starts with the new rate control; Intel drivers drop a first frame flagged as changing it.
         _rateControlChanged = _frameNumber > 0;
@@ -370,6 +409,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         var length = AssembleTemporalUnit(context, out var averageQp, out var tileCount);
         var assembled = Stopwatch.GetTimestamp();
         _outputLength = length;
+        _qp?.Observe(length, context.KeyFrame, (uint)context.Picture->Quantization.BaseQIndex, context.SubmittedTicks);
 
         var frame = new Av1EncodedFrame(context.FrameNumber, context.ReferenceFrame, length, context.KeyFrame, completed - context.SubmittedTicks, assembled - completed, averageQp, tileCount);
 
@@ -436,6 +476,19 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         ref var pic = ref *picture;
         pic = default;
         pic.FrameType = keyFrame ? D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE.D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE_KEY_FRAME : D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE.D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE_INTER_FRAME;
+        if (_qp is not null)
+        {
+            // Intel drivers take the quantizer from the picture; the constant QP carries it for drivers that read that.
+            var qp = _qp.Next(keyFrame);
+            pic.Quantization.BaseQIndex = qp;
+            if (_frameNumber > 0 && qp != _state->Cqp.ConstantQP_FullIntracodedFrame)
+                _rateControlChanged = true;
+
+            _state->Cqp.ConstantQP_FullIntracodedFrame = qp;
+            _state->Cqp.ConstantQP_InterPredictedFrame_PrevRefOnly = qp;
+            _state->Cqp.ConstantQP_InterPredictedFrame_BiDirectionalRef = qp;
+        }
+
         if (_autoSegmentation)
             pic.Flags = D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_FLAG_ENABLE_FRAME_SEGMENTATION_AUTO;
 
@@ -627,7 +680,8 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
             var subregions = (D3D12_VIDEO_ENCODER_FRAME_SUBREGION_METADATA*)(metadata + 1);
             var tiles = (D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES*)(subregions + tileCount);
             var postEncode = (D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES*)(tiles + 1);
-            averageQp = metadata->EncodeStats.AverageQP;
+            // Intel drivers report no average; the frame's base quantizer stands in for it.
+            averageQp = metadata->EncodeStats.AverageQP != 0 ? metadata->EncodeStats.AverageQP : postEncode->Quantization.BaseQIndex;
 
             long offset = 0;
             for (var i = 0; i < tileCount; i++)
@@ -846,13 +900,14 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
     private void SetRateControl(long bitrateBps)
     {
         var frameBits = bitrateBps / _options.FrameRate;
-        _state->Cbr = new D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR
+        _state->Cbr = new D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR1
         {
             TargetBitRate = (ulong)bitrateBps,
             InitialQP = _options.InitialQp,
             MaxFrameBitSize = (ulong)(frameBits * _options.MaxFrameSizeFrames),
             VBVCapacity = (ulong)(frameBits * _options.VbvFrames),
             InitialVBVFullness = (ulong)(frameBits * _options.VbvFrames * _options.InitialVbvFullness),
+            QualityVsSpeed = _options.QualityVsSpeed ?? 0,
         };
     }
 
@@ -891,23 +946,44 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         return desc;
     }
 
+    /// <summary>
+    /// CBR, or constant QP under <see cref="Av1RateControl.PerFrameQp"/>. A speed setting needs the extension structs;
+    /// without it the base structs are passed, which are the extension structs less their last field.
+    /// </summary>
     private D3D12_VIDEO_ENCODER_RATE_CONTROL RateControlDesc()
     {
-        var flags = _vbvEnabled ? D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_VBV_SIZES : D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_NONE;
+        var flags = D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_NONE;
+        var extended = _options.QualityVsSpeed.HasValue;
+        if (extended)
+            flags |= D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_EXTENSION1_SUPPORT | D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_QUALITY_VS_SPEED;
+
+        var desc = new D3D12_VIDEO_ENCODER_RATE_CONTROL
+        {
+            TargetFrameRate = new DXGI_RATIONAL { Numerator = _options.FrameRateNumerator, Denominator = _options.FrameRateDenominator },
+        };
+
+        if (_qp is not null)
+        {
+            desc.Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CQP;
+            desc.Flags = flags;
+            desc.ConfigParams.DataSize = (uint)(extended ? sizeof(D3D12_VIDEO_ENCODER_RATE_CONTROL_CQP1) : sizeof(D3D12_VIDEO_ENCODER_RATE_CONTROL_CQP));
+            desc.ConfigParams.Anonymous.pConfiguration_CQP1 = (nint)(&_state->Cqp);
+            return desc;
+        }
+
+        if (_vbvEnabled)
+            flags |= D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_VBV_SIZES;
+
         if (_options.MaxFrameSizeFrames > 0)
             flags |= D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_MAX_FRAME_SIZE;
 
         if (_options.InitialQp > 0)
             flags |= D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAGS.D3D12_VIDEO_ENCODER_RATE_CONTROL_FLAG_ENABLE_INITIAL_QP;
 
-        var desc = new D3D12_VIDEO_ENCODER_RATE_CONTROL
-        {
-            Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR,
-            Flags = flags,
-            TargetFrameRate = new DXGI_RATIONAL { Numerator = _options.FrameRateNumerator, Denominator = _options.FrameRateDenominator },
-        };
-        desc.ConfigParams.DataSize = (uint)sizeof(D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR);
-        desc.ConfigParams.Anonymous.pConfiguration_CBR = (nint)(&_state->Cbr);
+        desc.Mode = D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE.D3D12_VIDEO_ENCODER_RATE_CONTROL_MODE_CBR;
+        desc.Flags = flags;
+        desc.ConfigParams.DataSize = (uint)(extended ? sizeof(D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR1) : sizeof(D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR));
+        desc.ConfigParams.Anonymous.pConfiguration_CBR1 = (nint)(&_state->Cbr);
         return desc;
     }
 
@@ -1046,7 +1122,8 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         public D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS SuggestedLevel;
         public D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION CodecConfig;
         public D3D12_VIDEO_ENCODER_AV1_SEQUENCE_STRUCTURE Gop;
-        public D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR Cbr;
+        public D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR1 Cbr;
+        public D3D12_VIDEO_ENCODER_RATE_CONTROL_CQP1 Cqp;
         public D3D12_VIDEO_ENCODER_PICTURE_RESOLUTION_DESC Resolution;
         public D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES Tiles;
         public D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOLUTION_SUPPORT_LIMITS1 ResolutionLimits;

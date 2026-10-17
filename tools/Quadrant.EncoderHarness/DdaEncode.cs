@@ -24,12 +24,14 @@ internal static class DdaEncode
             TileRows = s.TileRows,
             VbvFrames = s.VbvFrames,
             MaxFrames = s.Frames + WarmupFrames,
+            RateControl = s.RateControl,
+            QualityVsSpeed = s.Speed,
         };
 
         var sink = new MeasuringSink(s, device);
         using var pipeline = new StreamPipeline(adapter, device, s.Display, settings, sink);
         Console.WriteLine($"Capturing {pipeline.OutputName}: {pipeline.Width}x{pipeline.Height} at {pipeline.RefreshRate:F2} Hz");
-        Console.WriteLine($"Encoder: D3D12 Video Encode, {s.TileColumns}x{s.TileRows} tiles, VBV {s.VbvFrames} frame(s), CBR {s.Mbps} Mbps at {pipeline.FrameRate} fps, pipeline depth {s.Pipeline}");
+        Console.WriteLine($"Encoder: D3D12 Video Encode, {s.TileColumns}x{s.TileRows} tiles, VBV {s.VbvFrames} frame(s), {s.Mbps} Mbps at {pipeline.FrameRate} fps, rate control {s.RateControl?.ToString() ?? "by GPU"}, speed {s.Speed?.ToString() ?? "by GPU"}, pipeline depth {s.Pipeline}");
         try
         {
             sink.Open(pipeline);

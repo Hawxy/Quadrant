@@ -33,12 +33,13 @@ public class MfAv1DecoderTests
     }
 
     [Test]
-    [Arguments(4)]
-    [Arguments(7)]
-    public async Task A_recovery_from_an_older_frame_decodes_after_a_loss(int referenceFrames)
+    [Arguments(4, Av1RateControl.DriverCbr)]
+    [Arguments(7, Av1RateControl.DriverCbr)]
+    [Arguments(7, Av1RateControl.PerFrameQp)]
+    public async Task A_recovery_from_an_older_frame_decodes_after_a_loss(int referenceFrames, Av1RateControl rateControl)
     {
         using var gpu = TestGpu.Open();
-        using var encoder = gpu.CreateEncoder(depth: 1, referenceFrames);
+        using var encoder = gpu.CreateEncoder(depth: 1, referenceFrames, rateControl);
         using var device = D3D11Device.Create(gpu.Adapter);
         using var decoder = CreateDecoder(device);
 
@@ -67,14 +68,15 @@ public class MfAv1DecoderTests
     }
 
     [Test]
-    [Arguments("0,1")]
-    [Arguments("0,10")]
-    [Arguments("0,10,11,12")]
-    public async Task Inter_frames_after_any_key_frame_decode(string keyFrames)
+    [Arguments("0,1", Av1RateControl.DriverCbr)]
+    [Arguments("0,10", Av1RateControl.DriverCbr)]
+    [Arguments("0,10,11,12", Av1RateControl.DriverCbr)]
+    [Arguments("0,10,11,12", Av1RateControl.PerFrameQp)]
+    public async Task Inter_frames_after_any_key_frame_decode(string keyFrames, Av1RateControl rateControl)
     {
         var keys = keyFrames.Split(',').Select(int.Parse).ToHashSet();
         using var gpu = TestGpu.Open();
-        using var encoder = gpu.CreateEncoder(depth: 1);
+        using var encoder = gpu.CreateEncoder(depth: 1, rateControl: rateControl);
         using var device = D3D11Device.Create(gpu.Adapter);
         using var decoder = CreateDecoder(device);
 

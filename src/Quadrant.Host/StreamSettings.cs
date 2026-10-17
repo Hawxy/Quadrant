@@ -23,6 +23,12 @@ public sealed record StreamSettings
     /// </summary>
     public int ReferenceFrames { get; init; } = 7;
 
+    /// <summary>Rate control, or null to choose by GPU: per-frame QP on Intel, the driver's CBR elsewhere.</summary>
+    public Av1RateControl? RateControl { get; init; }
+
+    /// <summary>The driver's encode speed setting, or null to choose by GPU: the fastest (0) on Intel, the driver default elsewhere.</summary>
+    public uint? QualityVsSpeed { get; init; }
+
     /// <summary>The stream stops by itself after this many frames; 0 runs until <see cref="StreamPipeline.Stop"/>.</summary>
     public long MaxFrames { get; init; }
 }

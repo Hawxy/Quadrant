@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <ProjectReference Include="..\Quadrant.Gpu\Quadrant.Gpu.csproj" />
+    <InternalsVisibleTo Include="Quadrant.Codec.Tests" />
   </ItemGroup>
 </Project>
