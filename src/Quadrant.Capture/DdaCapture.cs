@@ -18,7 +18,14 @@ public sealed unsafe class DdaCapture : IDisposable
 {
     private const int WaitTimeout = unchecked((int)0x887A0027);
     private const int AccessLost = unchecked((int)0x887A0026);
+    private const int AccessDenied = unchecked((int)0x80070005);
+    private const int DxgiAccessDenied = unchecked((int)0x887A002B);
+    private const int NotCurrentlyAvailable = unchecked((int)0x887A0022);
+    private const int SessionDisconnected = unchecked((int)0x887A0028);
     private const uint GenericAll = 0x10000000;
+
+    // An output that cannot be duplicated again for this long, other than for a secure desktop, has gone.
+    private static readonly long LostAfter = 3 * Stopwatch.Frequency;
 
     private static readonly Guid Texture2DIid = typeof(ID3D11Texture2D).GUID;
 
@@ -35,10 +42,12 @@ public sealed unsafe class DdaCapture : IDisposable
     private readonly ulong[] _readerValues;
     private readonly nint _contextPtr;
     private readonly nint _sharedFencePtr;
+    private readonly InputDesktop _desktop = new();
     private IComObject<IDXGIOutputDuplication>? _duplication;
     private nint _duplicationPtr;
     private ulong _fenceValue;
     private int _next;
+    private long _unavailableSince;
 
     /// <param name="output">Index of the output among the adapter's outputs.</param>
     /// <param name="ringSize">Shared textures to rotate through, so a copy can proceed while the previous image is read.</param>
@@ -60,12 +69,19 @@ public sealed unsafe class DdaCapture : IDisposable
             _output = OpenOutput(adapter, output);
             _output.Object.GetDesc(out var outputDesc).ThrowOnError();
             OutputName = outputDesc.DeviceName.ToString().TrimEnd('\0');
-            OpenDuplication().ThrowOnError();
-            // ModeDesc.Format is the desktop's own format (R16G16B16A16_FLOAT on HDR); the frames are B8G8R8A8.
-            _duplication!.Object.GetDesc(out var desc);
-            Width = desc.ModeDesc.Width;
-            Height = desc.ModeDesc.Height;
-            RefreshRate = desc.ModeDesc.RefreshRate.Denominator == 0 ? 0 : (double)desc.ModeDesc.RefreshRate.Numerator / desc.ModeDesc.RefreshRate.Denominator;
+            // While a desktop this process cannot open has input, the capture thread opens the duplication later.
+            var opened = OpenDuplication();
+            if (opened.IsSuccess)
+            {
+                _duplication!.Object.GetDesc(out var desc);
+                (Width, Height, RefreshRate) = ModeOf(desc);
+            }
+            else
+            {
+                var r = outputDesc.DesktopCoordinates;
+                (Width, Height, RefreshRate) = ((uint)(r.right - r.left), (uint)(r.bottom - r.top), DisplayOutputs.RefreshRateOf(OutputName));
+                _unavailableSince = Stopwatch.GetTimestamp();
+            }
 
             var device1 = (ID3D11Device1)_d3d11.Object;
             for (var i = 0; i < ringSize; i++)
@@ -125,8 +141,17 @@ public sealed unsafe class DdaCapture : IDisposable
     /// <summary>Presented images skipped because nothing on the output changed.</summary>
     public long UnchangedImages { get; private set; }
 
-    /// <summary>True once the output came back from a lost duplication at another size; recreate the capture to continue.</summary>
-    public bool SizeChanged { get; private set; }
+    /// <summary>True once the output came back from a lost duplication at another size or refresh rate; recreate the capture to continue.</summary>
+    public bool ModeChanged { get; private set; }
+
+    /// <summary>True once the output could not be duplicated for a few seconds for a reason other than a secure desktop, as after it was unplugged.</summary>
+    public bool OutputLost { get; private set; }
+
+    /// <summary>Stopwatch timestamp since which the output cannot be duplicated, or 0 while it can.</summary>
+    public long UnavailableSince => Volatile.Read(ref _unavailableSince);
+
+    /// <summary>The output is unavailable because a desktop this process cannot open has input, such as a UAC prompt or the lock screen for a process that is not SYSTEM.</summary>
+    public bool SecureDesktop { get; private set; }
 
     /// <summary>ID3D12Resource pointers of the shared B8G8R8A8_UNORM textures, in the COMMON state.</summary>
     public ReadOnlySpan<nint> Textures => _texturePtrs;
@@ -144,31 +169,18 @@ public sealed unsafe class DdaCapture : IDisposable
     /// <summary>
     /// Waits up to <paramref name="timeoutMilliseconds"/> for a new desktop image and starts copying it into the next
     /// shared texture. Returns false on a timeout, when only the pointer or nothing at all changed, or after the duplication was lost (it
-    /// is reopened on the next call, for example after a switch to the secure desktop), and from then on if the output
-    /// came back at another size (<see cref="SizeChanged"/>).
+    /// is reopened on the next call, on whichever desktop has input then), and from then on if the output came back in
+    /// another mode (<see cref="ModeChanged"/>) or did not come back (<see cref="OutputLost"/>). Call it from one thread,
+    /// which it moves to the input desktop.
     /// </summary>
     public bool TryAcquire(uint timeoutMilliseconds, out CapturedFrame frame)
     {
         frame = default;
-        if (SizeChanged)
+        if (ModeChanged || OutputLost)
             return false;
 
-        // Reopening fails while the output is unavailable, for example on the secure desktop or during a mode change.
-        if (_duplicationPtr == 0)
-        {
-            if (OpenDuplication().IsError)
-            {
-                Thread.Sleep((int)Math.Min(timeoutMilliseconds, 100));
-                return false;
-            }
-
-            _duplication!.Object.GetDesc(out var desc);
-            if (desc.ModeDesc.Width != Width || desc.ModeDesc.Height != Height)
-            {
-                SizeChanged = true;
-                return false;
-            }
-        }
+        if (_duplicationPtr == 0 && !Reopen(timeoutMilliseconds))
+            return false;
 
         DXGI_OUTDUPL_FRAME_INFO info;
         nint resource;
@@ -215,6 +227,48 @@ public sealed unsafe class DdaCapture : IDisposable
         }
     }
 
+    /// <summary>
+    /// Opens the duplication again on the input desktop. It fails while a secure desktop this process cannot open has
+    /// input, during a mode change, and for good once the output is gone.
+    /// </summary>
+    private bool Reopen(uint timeoutMilliseconds)
+    {
+        var desktop = _desktop.Follow();
+        var hr = OpenDuplication();
+        if (hr.IsError)
+        {
+            var now = Stopwatch.GetTimestamp();
+            if (_unavailableSince == 0)
+                Volatile.Write(ref _unavailableSince, now);
+
+            SecureDesktop = desktop == DesktopSwitch.Denied || hr.Value is AccessDenied or DxgiAccessDenied;
+            if (!SecureDesktop && hr.Value is not (NotCurrentlyAvailable or SessionDisconnected) && now - _unavailableSince > LostAfter)
+                OutputLost = true;
+
+            Thread.Sleep((int)Math.Min(timeoutMilliseconds, 100));
+            return false;
+        }
+
+        Volatile.Write(ref _unavailableSince, 0);
+        SecureDesktop = false;
+        _duplication!.Object.GetDesc(out var desc);
+        var (width, height, refreshRate) = ModeOf(desc);
+        if (width != Width || height != Height || Math.Abs(refreshRate - RefreshRate) > 0.5)
+        {
+            ModeChanged = true;
+            return false;
+        }
+
+        return true;
+    }
+
+    // ModeDesc.Format is the desktop's own format (R16G16B16A16_FLOAT on HDR); the frames are B8G8R8A8.
+    private static (uint Width, uint Height, double RefreshRate) ModeOf(in DXGI_OUTDUPL_DESC desc)
+    {
+        var rate = desc.ModeDesc.RefreshRate;
+        return (desc.ModeDesc.Width, desc.ModeDesc.Height, rate.Denominator == 0 ? 0 : (double)rate.Numerator / rate.Denominator);
+    }
+
     private static IComObject<IDXGIOutput1> OpenOutput(GpuAdapter adapter, int index)
     {
         Functions.CreateDXGIFactory2(0, typeof(IDXGIFactory4).GUID, out var factoryPtr).ThrowOnError();
@@ -232,7 +286,7 @@ public sealed unsafe class DdaCapture : IDisposable
     }
 
     // Asking for B8G8R8A8 alone makes DXGI convert HDR desktops to SDR. DuplicateOutput1 requires a per-monitor DPI
-    // aware caller, so the thread is made aware for the call.
+    // aware caller, so the thread is made aware for the call. Throws when the device is lost, which reopening cannot fix.
     private HRESULT OpenDuplication()
     {
         var device = ComInterop.InterfacePointer(_d3d11);
@@ -260,6 +314,10 @@ public sealed unsafe class DdaCapture : IDisposable
             _duplication = new ComObject<IDXGIOutputDuplication>(duplication);
             _duplicationPtr = ComInterop.InterfacePointer(_duplication);
         }
+        else if (DeviceLoss.IsLost(hr))
+        {
+            hr.ThrowOnError();
+        }
 
         return hr;
     }
@@ -274,6 +332,7 @@ public sealed unsafe class DdaCapture : IDisposable
     public void Dispose()
     {
         CloseDuplication();
+        _desktop.Dispose();
         _sharedFence?.Dispose();
         _fence?.Dispose();
         foreach (var texture in _sharedTextures)

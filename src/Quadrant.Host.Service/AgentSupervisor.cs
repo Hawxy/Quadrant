@@ -115,21 +115,29 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
 /// <param name="AsService">True when running as a Windows service (SYSTEM in session 0).</param>
 internal sealed record AgentLaunch(string Path, string Arguments, string LogDirectory, bool AsService);
 
-/// <summary>A running agent process and the named event that asks it to stop.</summary>
+/// <summary>
+/// A running agent process, the named event that asks it to stop, and, as a service, the event through which it asks
+/// for Ctrl+Alt+Del, which only a service can press.
+/// </summary>
 internal sealed class Agent : IDisposable
 {
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(5);
 
     private readonly Process _process;
     private readonly EventWaitHandle _stop;
+    private readonly EventWaitHandle? _secureAttention;
+    private readonly RegisteredWaitHandle? _secureAttentionWait;
     private readonly long _started = Stopwatch.GetTimestamp();
 
-    private Agent(Process process, EventWaitHandle stop, uint session, string logFile)
+    private Agent(Process process, EventWaitHandle stop, EventWaitHandle? secureAttention, uint session, string logFile)
     {
         _process = process;
         _stop = stop;
+        _secureAttention = secureAttention;
         Session = session;
         LogFile = logFile;
+        if (secureAttention is not null)
+            _secureAttentionWait = ThreadPool.RegisterWaitForSingleObject(secureAttention, (_, _) => SecureAttention.SendFromService(), null, Timeout.Infinite, executeOnlyOnce: false);
     }
 
     public int ProcessId => _process.Id;
@@ -150,11 +158,17 @@ internal sealed class Agent : IDisposable
         var logFile = System.IO.Path.Combine(launch.LogDirectory, $"agent-{DateTime.Now:yyyyMMdd-HHmmss}.log");
 
         // A SYSTEM service and the agent it starts in another session share only the global namespace.
-        var eventName = $"{(launch.AsService ? "Global" : "Local")}\\QuadrantAgentStop-{Guid.NewGuid():N}";
+        var id = Guid.NewGuid().ToString("N");
+        var eventName = $"{(launch.AsService ? "Global" : "Local")}\\QuadrantAgentStop-{id}";
         var stop = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
+        var sasName = $"Global\\QuadrantAgentSas-{id}";
+        var secureAttention = launch.AsService ? new EventWaitHandle(false, EventResetMode.AutoReset, sasName) : null;
         try
         {
             var arguments = $"{launch.Arguments} --log \"{logFile}\" --stop-event {eventName} --supervisor {Environment.ProcessId}";
+            if (secureAttention is not null)
+                arguments += $" --sas-event {sasName}";
+
             var directory = System.IO.Path.GetDirectoryName(launch.Path)!;
             Process process;
             if (launch.AsService)
@@ -167,11 +181,12 @@ internal sealed class Agent : IDisposable
                     ?? throw new InvalidOperationException($"{launch.Path} did not start.");
             }
 
-            return new Agent(process, stop, session, logFile);
+            return new Agent(process, stop, secureAttention, session, logFile);
         }
         catch
         {
             stop.Dispose();
+            secureAttention?.Dispose();
             throw;
         }
     }
@@ -187,6 +202,8 @@ internal sealed class Agent : IDisposable
     public void Dispose()
     {
         _process.Dispose();
+        _secureAttentionWait?.Unregister(null);
+        _secureAttention?.Dispose();
         _stop.Dispose();
     }
 }

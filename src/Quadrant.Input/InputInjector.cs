@@ -1,3 +1,4 @@
+using Quadrant.Interop;
 using Quadrant.Protocol;
 using Windows.Win32;
 using Windows.Win32.UI.Input.KeyboardAndMouse;
@@ -21,9 +22,9 @@ internal interface IInputSink
 /// Replays the client's <see cref="PacketType.Input"/> datagrams on the host with SendInput. Events already applied
 /// from an earlier datagram are skipped; after each datagram the injected key and button state is made to match the
 /// client's, which repairs any loss. Keys are injected by scan code, so the host's keyboard layout applies, as it
-/// would for a local keyboard. Single-threaded; does not allocate.
+/// would for a local keyboard. Single-threaded; does not allocate. Dispose once the thread that applies input has ended.
 /// </summary>
-public sealed class InputInjector
+public sealed class InputInjector : IDisposable
 {
     private const int BatchCapacity = 64;
 
@@ -73,6 +74,8 @@ public sealed class InputInjector
         Reconcile(stackalloc byte[InputPacket.KeyStateLength], 0);
         Flush();
     }
+
+    public void Dispose() => (_sink as IDisposable)?.Dispose();
 
     private void Apply(in InputEvent e)
     {
@@ -208,12 +211,48 @@ public sealed class InputInjector
         }
     }
 
-    private sealed unsafe class SystemInputSink : IInputSink
+    /// <summary>
+    /// Sends from whichever desktop has input, so keys and clicks reach a UAC prompt or the lock screen too. The first
+    /// thread to send keeps following the input desktop; another thread (a release at the end of the session) follows
+    /// it for that one call. The input desktop changes rarely, so the sending thread checks it at most every 50 ms.
+    /// </summary>
+    private sealed unsafe class SystemInputSink : IInputSink, IDisposable
     {
+        private const int FollowIntervalMilliseconds = 50;
+
+        private readonly InputDesktop _desktop = new();
+        private int _thread;
+        private long _nextFollow;
+
         public void Send(ReadOnlySpan<INPUT> inputs)
+        {
+            if (_thread == 0)
+                _thread = Environment.CurrentManagedThreadId;
+
+            if (_thread == Environment.CurrentManagedThreadId)
+            {
+                var now = Environment.TickCount64;
+                if (now >= _nextFollow)
+                {
+                    _desktop.Follow();
+                    _nextFollow = now + FollowIntervalMilliseconds;
+                }
+
+                SendInput(inputs);
+                return;
+            }
+
+            using var desktop = new InputDesktop();
+            desktop.Follow();
+            SendInput(inputs);
+        }
+
+        private static void SendInput(ReadOnlySpan<INPUT> inputs)
         {
             fixed (INPUT* first = inputs)
                 PInvoke.SendInput((uint)inputs.Length, first, sizeof(INPUT));
         }
+
+        public void Dispose() => _desktop.Dispose();
     }
 }

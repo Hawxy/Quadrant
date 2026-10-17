@@ -18,3 +18,10 @@ TOKEN_ACCESS_MASK
 STARTUPINFOW
 PROCESS_INFORMATION
 PROCESS_CREATION_FLAGS
+OpenInputDesktop
+SetThreadDesktop
+CloseDesktop
+GetUserObjectInformation
+SendSAS
+GetThreadDesktop
+GetCurrentThreadId

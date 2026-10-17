@@ -38,6 +38,9 @@ internal interface IStreamViewHost
 
     void SetMaxMbps(double mbps);
 
+    /// <summary>Ctrl+Alt+Del on the host.</summary>
+    void SendSecureAttention();
+
     VideoReassembler.Counters? Counters(byte stream);
 }
 
@@ -69,8 +72,12 @@ public readonly record struct ViewStats(
 public sealed class StreamView : IStreamWindowEvents, IDisposable
 {
     private const int PoolSize = 16;
+
+    // Half a minute of retries, as long as a driver update can take.
+    private const int MaxRecoveries = 60;
     private static readonly long KeyFrameRetry = Stopwatch.Frequency / 10;
     private static readonly TimeSpan NoticeTime = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan RecoveryInterval = TimeSpan.FromMilliseconds(500);
     private static readonly int[] BitrateChoices = [10, 20, 30, 50, 80, 100, 150, 200, 300, 500];
 
     private readonly GpuAdapter _adapter;
@@ -151,6 +158,9 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
     /// <summary>A line for the user over the picture; any thread.</summary>
     internal void ShowNotice(string text) => _overlay.ShowNotice(text, NoticeTime);
 
+    /// <summary>A line for the user that stays for <paramref name="duration"/> unless another replaces it; any thread.</summary>
+    internal void ShowNotice(string text, TimeSpan duration) => _overlay.ShowNotice(text, duration);
+
     public void SetHostCursor(nint cursor, bool visible) => _window.SetHostCursor(cursor, visible);
 
     /// <summary>Called on the media receive thread.</summary>
@@ -189,31 +199,70 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
         _host.RequestKeyFrame(stream, frame);
     }
 
+    /// <summary>
+    /// Runs the render loop. When the graphics device is lost (a driver reset, update or crash), the presenter and
+    /// decoder are made again on the adapter as it is enumerated now, and the host is asked for a key frame.
+    /// </summary>
     private void Render()
     {
         using var mmcss = MmcssScope.Enter("Games");
-        VideoPresenter? presenter = null;
-        MfAv1Decoder? decoder = null;
-        try
+        GpuAdapter? recovered = null;
+        var recoveries = 0;
+        while (!_stopping)
         {
-            var started = _started;
-            Volatile.Write(ref _pendingAttach, null);
-            presenter = new VideoPresenter(_adapter, _window.Handle, started.Width, started.Height, (uint)_resizeWidth, (uint)_resizeHeight);
-            decoder = new MfAv1Decoder(presenter.Device, started.Width, started.Height);
-            presenter.PresentBlank(_overlay);
-            RenderLoop(presenter, ref decoder);
+            VideoPresenter? presenter = null;
+            MfAv1Decoder? decoder = null;
+            try
+            {
+                if (recoveries > 0)
+                {
+                    recovered?.Dispose();
+                    recovered = null;
+                    recovered = GpuAdapter.FirstHardware();
+                }
+
+                var started = _started;
+                Volatile.Write(ref _pendingAttach, null);
+                presenter = new VideoPresenter(recovered ?? _adapter, _window.Handle, started.Width, started.Height, (uint)Volatile.Read(ref _resizeWidth), (uint)Volatile.Read(ref _resizeHeight));
+                decoder = new MfAv1Decoder(presenter.Device, started.Width, started.Height);
+                presenter.PresentBlank(_overlay);
+                if (recoveries > 0)
+                {
+                    // The new decoder has no reference frames. A loss after every frame the host has sent so far makes it send a key frame.
+                    _dropUntilKeyFrame = true;
+                    _host.RequestKeyFrame(started.StreamId, long.MaxValue);
+                    ShowNotice("The graphics driver restarted.");
+                    recoveries = 0;
+                }
+
+                RenderLoop(presenter, ref decoder);
+                break;
+            }
+            catch (Exception e) when (!_stopping && (recoveries > 0 || DeviceLost(e, presenter)) && recoveries < MaxRecoveries)
+            {
+                // While the driver restarts, creating the device fails in other ways too, so retries take any error.
+                if (recoveries++ == 0)
+                    Console.Error.WriteLine($"[#{_started.StreamId}] The graphics device was lost; making a new one.");
+            }
+            catch (Exception e)
+            {
+                Console.Error.WriteLine($"[#{_started.StreamId}] The stream view stopped: {e}");
+                _window.SetTitle($"{_title}: {e.Message}");
+                break;
+            }
+            finally
+            {
+                decoder?.Dispose();
+                presenter?.Dispose();
+            }
+
+            Thread.Sleep(RecoveryInterval);
         }
-        catch (Exception e)
-        {
-            Console.Error.WriteLine($"[#{_started.StreamId}] The stream view stopped: {e}");
-            _window.SetTitle($"{_title}: {e.Message}");
-        }
-        finally
-        {
-            decoder?.Dispose();
-            presenter?.Dispose();
-        }
+
+        recovered?.Dispose();
     }
+
+    private static bool DeviceLost(Exception e, VideoPresenter? presenter) => DeviceLoss.IsLost(e) || presenter?.DeviceLost == true;
 
     private void RenderLoop(VideoPresenter presenter, ref MfAv1Decoder decoder)
     {
@@ -255,12 +304,17 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
                         if (decoder.Decode(pending.Data.AsSpan(0, pending.Length), pending.Frame.Index, out var decodedPicture))
                             (picture, decoded, newest) = (decodedPicture, true, pending.Frame);
                     }
-                    catch (Exception e)
+                    catch (Exception e) when (!DeviceLost(e, presenter))
                     {
                         Console.Error.WriteLine($"[#{stream}] Decode failed: {e.Message}");
                         decoder.Flush();
                         decoded = false;
                         _host.RequestKeyFrame(stream, pending.Frame.Index);
+                    }
+                    catch
+                    {
+                        _free.TryEnqueue(pending);
+                        throw;
                     }
 
                     _decode.RecordTicks(Stopwatch.GetTimestamp() - start);
@@ -385,6 +439,7 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
             {
                 Text = _window.CapturesMouse ? "Release mouse" : "Capture mouse", Icon = "", Hint = "Ctrl+Alt+Shift+M", Invoke = _window.ToggleCapture,
             },
+            new MenuItem { Text = "Send Ctrl+Alt+Del", Icon = "\uE765", Hint = "Ctrl+Alt+End", Invoke = _host.SendSecureAttention },
             new MenuItem { Text = "Metrics", Icon = "", Submenu = MetricsItems },
             new MenuItem { Text = "Bitrate", Icon = "", Submenu = BitrateItems },
             new MenuItem { Text = "Hide button", Icon = "", Hint = "Ctrl+Alt+Shift+O", Invoke = () => _overlay.SetButtonHidden(true) },
@@ -450,6 +505,8 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
     void IStreamWindowEvents.OnCloseRequested() => _host.OnViewClosed(this);
 
     void IStreamWindowEvents.OnDisconnectRequested() => _host.OnDisconnectRequested();
+
+    void IStreamWindowEvents.OnSecureAttentionRequested() => _host.SendSecureAttention();
 
     /// <summary>Stops the render thread, which releases the swap chain, before the window goes. Only the first call does anything.</summary>
     public void Dispose()

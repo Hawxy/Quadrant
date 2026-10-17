@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
+using System.Threading.Channels;
 using Quadrant.Input;
 using Quadrant.Protocol;
 using Quadrant.Transport.Congestion;
@@ -13,43 +14,46 @@ namespace Quadrant.Host.Agent;
 /// One connected client: offers the monitors, streams the ones it asks for over the session's media channel (opening,
 /// switching and closing streams as the client asks), steers each stream from the client's feedback (bitrate, FEC,
 /// recovery), replays the client's keyboard and mouse, and tells the client which cursor to show, until the client
-/// leaves or the agent stops.
+/// leaves or the agent stops. A stream whose monitor changes mode, moves to another output, or whose GPU device is
+/// lost is replaced by a new one on the same monitor, so the client's window stays.
 /// </summary>
-internal sealed class ClientSession(HostConnection connection, MonitorCatalog catalog, MediaSocket media, ServeOptions options, AgentLifetime lifetime) : IHostMediaEvents, IInputLayout
+/// <param name="takenOver">Cancelled when the same client connects again, which ends this session in favour of the new one.</param>
+internal sealed class ClientSession(
+    HostConnection connection, MonitorCatalog catalog, MediaSocket media, ServeOptions options, AgentLifetime lifetime, CancellationToken takenOver) : IHostMediaEvents, IInputLayout
 {
-    private static readonly TimeSpan CursorInterval = TimeSpan.FromMilliseconds(16);
+    private const int CursorIntervalMilliseconds = 16;
 
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan MediaTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ClientSilence = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan AcknowledgeTimeout = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan UnavailableNotice = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan DeviceRecoveryTimeout = TimeSpan.FromSeconds(30);
 
     private readonly SessionStream?[] _streams = new SessionStream?[256];
 
     /// <summary>Serializes opening and ending streams between the control and supervise loops.</summary>
     private readonly SemaphoreSlim _streamsLock = new(1, 1);
+    private readonly Channel<ControlMessage> _requests = Channel.CreateUnbounded<ControlMessage>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
     private IReadOnlyList<AgentMonitor> _monitors = [];
     private HostMediaChannel? _channel;
     private InputInjector? _input;
     private BitrateController? _controller;
     private int _maxDatagram;
     private int _nextStreamId;
+    private bool _unavailableNoticed;
 
     private string Who => $"{connection.ClientName} ({connection.RemoteEndPoint})";
 
     public async Task RunAsync()
     {
         var control = connection.Control;
-        using var session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, takenOver);
         try
         {
             var monitors = catalog.Monitors();
             _monitors = monitors;
-            var offered = new List<MonitorInfo>(monitors.Count);
-            foreach (var m in monitors)
-                offered.Add(new MonitorInfo(m.Id, m.Output.Name, (uint)m.Output.Width, (uint)m.Output.Height, m.Output.RefreshRate * 1000, m.Output.IsPrimary));
-
-            await control.SendAsync(new MonitorList(offered), session.Token);
+            await control.SendAsync(Offer(monitors), session.Token);
             using var startTimeout = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
             startTimeout.CancelAfter(StartTimeout);
             var start = await control.ReceiveAsync<StartStreams>(startTimeout.Token);
@@ -108,13 +112,14 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
                 await StartWhenAcknowledgedAsync(stream, session.Token);
 
             var controlLoop = ControlLoopAsync(session.Token);
+            var requestLoop = RequestLoopAsync(session.Token);
             var superviseLoop = SuperviseAsync(session.Token);
             var cursorLoop = CursorLoopAsync(session.Token);
-            var ended = await Task.WhenAny(controlLoop, superviseLoop, cursorLoop);
+            var ended = await Task.WhenAny(controlLoop, requestLoop, superviseLoop, cursorLoop);
             await session.CancelAsync();
 
             // Every loop must finish before the streams are torn down; the first to end says why.
-            await Task.WhenAll(controlLoop, superviseLoop, cursorLoop).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(controlLoop, requestLoop, superviseLoop, cursorLoop).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             await ended;
         }
         catch (Exception e) when (e is ControlProtocolException or InvalidDataException)
@@ -124,9 +129,24 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         }
         catch (Exception e) when (e is SessionEndedException or OperationCanceledException or QuicException or EndOfStreamException or IOException)
         {
-            Console.WriteLine(lifetime.IsStopping ? $"Ending the session with {Who}: the agent is stopping." : $"Session with {Who} ended: {Describe(e)}");
-            if (lifetime.IsStopping)
+            if (takenOver.IsCancellationRequested)
+            {
+                Console.WriteLine($"Session with {Who} handed over to the client's new connection.");
+            }
+            else if (lifetime.StoppedByService)
+            {
+                // The service moves the agent to the new console session, so the client reconnects instead of giving up.
+                Console.WriteLine($"Ending the session with {Who}: the service is restarting the agent.");
+            }
+            else if (lifetime.IsStopping)
+            {
+                Console.WriteLine($"Ending the session with {Who}: the agent is stopping.");
                 await control.SendErrorAsync("The host is shutting down.");
+            }
+            else
+            {
+                Console.WriteLine($"Session with {Who} ended: {Describe(e)}");
+            }
         }
         finally
         {
@@ -138,8 +158,18 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
 
             _channel?.Dispose();
             _input?.ReleaseAll();
+            _input?.Dispose();
             _streamsLock.Dispose();
         }
+    }
+
+    private static MonitorList Offer(IReadOnlyList<AgentMonitor> monitors)
+    {
+        var offered = new List<MonitorInfo>(monitors.Count);
+        foreach (var m in monitors)
+            offered.Add(new MonitorInfo(m.Id, m.Output.Name, (uint)m.Output.Width, (uint)m.Output.Height, m.Output.RefreshRate * 1000, m.Output.IsPrimary));
+
+        return new MonitorList(offered);
     }
 
     private static async Task<bool> Within(Task task, TimeSpan timeout, CancellationToken cancellationToken)
@@ -231,6 +261,7 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         ApplyBitrate();
     }
 
+    /// <summary>Answers the client at once; requests that open or close streams wait their turn in <see cref="RequestLoopAsync"/>, so pings get answers while a stream starts.</summary>
     private async Task ControlLoopAsync(CancellationToken cancellationToken)
     {
         while (true)
@@ -241,21 +272,46 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
                 case Ping ping:
                     await connection.Control.SendAsync(new Pong(ping.ClientMicros, WireClock.Now), cancellationToken);
                     break;
-                case OpenStream open:
-                    await OpenStreamAsync(open, cancellationToken);
-                    break;
-                case CloseStream close:
-                    await CloseStreamAsync(close.StreamId, cancellationToken);
+                case OpenStream or CloseStream:
+                    _requests.Writer.TryWrite(message);
                     break;
                 case SetBitrate bitrate:
                     var maxBps = Math.Min((long)(options.MaxMbps * 1_000_000), bitrate.MaxBitrateKbps * 1000L);
                     _controller!.SetMaximum(maxBps);
                     Console.WriteLine($"Session with {Who}: the client set the ceiling to {maxBps / 1e6:F0} Mbps.");
                     break;
+                case SecureAttention:
+                    await connection.Control.SendAsync(new Notice(PressCtrlAltDel()), cancellationToken);
+                    break;
                 case ErrorMessage error:
                     throw new SessionEndedException(error.Message);
             }
         }
+    }
+
+    private async Task RequestLoopAsync(CancellationToken cancellationToken)
+    {
+        await foreach (var request in _requests.Reader.ReadAllAsync(cancellationToken))
+        {
+            if (request is OpenStream open)
+                await OpenStreamAsync(open, cancellationToken);
+            else if (request is CloseStream close)
+                await CloseStreamAsync(close.StreamId, cancellationToken);
+        }
+    }
+
+    /// <summary>Has the service press Ctrl+Alt+Del, and says what happened.</summary>
+    private string PressCtrlAltDel()
+    {
+        if (lifetime.SecureAttention is not { } sas)
+            return "Ctrl+Alt+Del needs the host to run as the Quadrant service.";
+
+        if (!SecureAttentionPolicy.AllowsServices)
+            return "The host's policy does not let services press Ctrl+Alt+Del (Disable or enable software Secure Attention Sequence).";
+
+        Console.WriteLine($"Session with {Who}: Ctrl+Alt+Del.");
+        sas.Set();
+        return "Sent Ctrl+Alt+Del.";
     }
 
     /// <summary>Adds a stream, or switches one to another monitor; a switch keeps the old stream if the new one fails.</summary>
@@ -325,18 +381,29 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         return null;
     }
 
-    /// <summary>Prints a line per stream each second, restarts streams after mode changes, and watches for a silent client.</summary>
+    /// <summary>
+    /// Each second: prints a line per stream, replaces streams that stopped, tells the client when the screen cannot be
+    /// captured, and watches for a silent client. Every other second it also follows changes to the monitors.
+    /// </summary>
     private async Task SuperviseAsync(CancellationToken cancellationToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        var ticks = 0;
         while (await timer.WaitForNextTickAsync(cancellationToken))
         {
+            ticks++;
             if (Stopwatch.GetElapsedTime(_channel!.LastClientPacket) > ClientSilence)
                 throw new SessionEndedException($"nothing arrived from the client for {ClientSilence.TotalSeconds:F0} s.");
 
             await _streamsLock.WaitAsync(cancellationToken);
             try
             {
+                if (ticks == options.RemoveDeviceAfter)
+                {
+                    Console.WriteLine("Removing the GPU devices, as --remove-device-after asks.");
+                    catalog.RemoveDevices();
+                }
+
                 for (var i = 0; i < _streams.Length; i++)
                 {
                     if (Volatile.Read(ref _streams[i]) is not { } stream)
@@ -345,12 +412,23 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
                     var pipeline = stream.Pipeline;
                     if (pipeline.State is StreamState.Stopped or StreamState.Faulted)
                     {
+                        if (pipeline.DeviceLost)
+                        {
+                            await RecoverDeviceAsync(cancellationToken);
+                            break;
+                        }
+
                         await EndStoppedStreamAsync(stream, cancellationToken);
                         continue;
                     }
 
                     Console.WriteLine($"[{stream.Label}] {StatusLine.Format(pipeline, stream.Metrics.Latest, stream.Allocations)}  | {stream.TakeNetworkLine(_controller!)}");
                 }
+
+                if (ticks % 2 == 0)
+                    await CheckMonitorsAsync(cancellationToken);
+
+                await NoticeUnavailableAsync(cancellationToken);
             }
             finally
             {
@@ -359,35 +437,173 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         }
     }
 
-    /// <summary>Ends a stream whose pipeline stopped; after a mode change a new stream takes its place.</summary>
+    /// <summary>
+    /// Ends a stream whose pipeline stopped. After a mode change, or when its output went away but a monitor of the same
+    /// name is attached (possibly as another output), a new stream takes its place.
+    /// </summary>
     private async Task EndStoppedStreamAsync(SessionStream stream, CancellationToken cancellationToken)
     {
-        var reason = stream.Pipeline.StopReason ?? "Stopped";
-        var modeChanged = stream.Pipeline.ModeChanged;
-        EndStream(stream, modeChanged ? "Restarting after a mode change; until then" : reason);
-        await connection.Control.SendAsync(new StreamEnded(stream.Id, reason, Replaced: modeChanged), cancellationToken);
-        if (!modeChanged)
-            return;
+        var pipeline = stream.Pipeline;
+        var reason = pipeline.StopReason ?? "Stopped";
+        var monitor = pipeline.ModeChanged || pipeline.OutputLost ? FindMonitor(stream.Monitor) : null;
+        if (monitor is null && pipeline.OutputLost)
+            reason = $"{stream.Monitor.Output.Name} was disconnected.";
 
-        var next = await TryCreateStreamAsync(
-            stream.Monitor, null, $"[{stream.Label}] Could not restart", error => new StreamEnded(stream.Id, $"Could not restart after a mode change: {error}"), cancellationToken);
-        if (next is null)
-            return;
-
-        await AnnounceAsync(next, stream.Id, cancellationToken);
-        await StartWhenAcknowledgedAsync(next, cancellationToken);
+        EndStream(stream, monitor is not null ? "Restarting; until then" : reason);
+        await connection.Control.SendAsync(new StreamEnded(stream.Id, reason, Replaced: monitor is not null), cancellationToken);
+        if (monitor is not null)
+            await ReplaceAsync(stream, monitor, cancellationToken);
     }
 
     /// <summary>
-    /// Creates a stream on the monitor as it is now, since it may have moved or changed mode since the session
-    /// started. When that fails, logs it after <paramref name="log"/> and sends the client <paramref name="failure"/>.
+    /// The GPU device was lost (a driver reset, update or crash), which every stream on it shares: all streams end, the
+    /// adapters and devices are created again once the driver is back, and each stream restarts on its monitor.
+    /// </summary>
+    private async Task RecoverDeviceAsync(CancellationToken cancellationToken)
+    {
+        var lost = new List<SessionStream>();
+        for (var i = 0; i < _streams.Length; i++)
+        {
+            if (Volatile.Read(ref _streams[i]) is { } stream)
+            {
+                lost.Add(stream);
+                EndStream(stream, "GPU device lost; until then");
+                await connection.Control.SendAsync(new StreamEnded(stream.Id, "The host's graphics driver restarted.", Replaced: true), cancellationToken);
+            }
+        }
+
+        Console.WriteLine($"Session with {Who}: the GPU device was lost; waiting for the graphics driver.");
+        var restored = new AgentMonitor?[lost.Count];
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                // Devices are created here, so a driver that is not back yet fails now rather than when the streams start.
+                catalog.Reset();
+                var now = catalog.Monitors();
+                for (var i = 0; i < lost.Count; i++)
+                {
+                    restored[i] = now.Find(lost[i].Monitor.IsSame);
+                    if (restored[i] is { } monitor)
+                        catalog.Device(monitor);
+                }
+
+                if (Array.TrueForAll(restored, m => m is not null))
+                    break;
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                Console.WriteLine($"The graphics driver is not back yet: {e.Message}");
+                Array.Clear(restored);
+            }
+
+            if (Stopwatch.GetElapsedTime(started) > DeviceRecoveryTimeout)
+                break;
+
+            await Task.Delay(500, cancellationToken);
+        }
+
+        _monitors = TryListMonitors() ?? _monitors;
+        await connection.Control.SendAsync(Offer(_monitors), cancellationToken);
+        for (var i = 0; i < lost.Count; i++)
+        {
+            if (restored[i] is { } monitor)
+                await ReplaceAsync(lost[i], monitor, cancellationToken);
+            else
+                await connection.Control.SendAsync(new StreamEnded(lost[i].Id, $"{lost[i].Monitor.Output.Name} did not come back after the graphics driver restarted."), cancellationToken);
+        }
+    }
+
+    /// <summary>Starts a stream on <paramref name="monitor"/> in place of <paramref name="ended"/>, which the client was told is being replaced.</summary>
+    private async Task ReplaceAsync(SessionStream ended, AgentMonitor monitor, CancellationToken cancellationToken)
+    {
+        var next = await TryCreateStreamAsync(
+            monitor, null, $"[{ended.Label}] Could not restart", error => new StreamEnded(ended.Id, $"Could not restart {monitor.Output.Name}: {error}"), cancellationToken);
+        if (next is null)
+            return;
+
+        await AnnounceAsync(next, ended.Id, cancellationToken);
+        await StartWhenAcknowledgedAsync(next, cancellationToken);
+    }
+
+    /// <summary>The monitors attached now, or null; enumeration fails while a graphics driver restarts.</summary>
+    private List<AgentMonitor>? TryListMonitors()
+    {
+        try
+        {
+            return catalog.Monitors();
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"Could not list the monitors: {e.Message}");
+            return null;
+        }
+    }
+
+    private AgentMonitor? FindMonitor(AgentMonitor monitor) => TryListMonitors()?.Find(monitor.IsSame);
+
+    /// <summary>
+    /// Lists the monitors again. When they changed (one was attached, removed, moved or changed mode), running streams
+    /// take the new positions for mouse mapping and the client gets the new list.
+    /// </summary>
+    private async Task CheckMonitorsAsync(CancellationToken cancellationToken)
+    {
+        if (TryListMonitors() is not { } now)
+            return;
+
+        if (now.Count == _monitors.Count && now.TrueForAll(m => _monitors.Any(old => old.Id == m.Id && old.Output == m.Output)))
+            return;
+
+        _monitors = now;
+        for (var i = 0; i < _streams.Length; i++)
+        {
+            if (Volatile.Read(ref _streams[i]) is { } stream && now.Find(stream.Monitor.IsSame) is { } current)
+                stream.Monitor = current;
+        }
+
+        Console.WriteLine($"Session with {Who}: the monitors changed; {now.Count} attached.");
+        await connection.Control.SendAsync(Offer(now), cancellationToken);
+    }
+
+    /// <summary>Tells the client once when a monitor cannot be captured for a moment, as while a UAC prompt or the lock screen shows.</summary>
+    private async Task NoticeUnavailableAsync(CancellationToken cancellationToken)
+    {
+        SessionStream? unavailable = null;
+        for (var i = 0; i < _streams.Length && unavailable is null; i++)
+        {
+            if (Volatile.Read(ref _streams[i]) is { } stream && stream.Pipeline.UnavailableSince is var since and not 0 && Stopwatch.GetElapsedTime(since) > UnavailableNotice)
+                unavailable = stream;
+        }
+
+        if (unavailable is null)
+        {
+            _unavailableNoticed = false;
+            return;
+        }
+
+        if (_unavailableNoticed)
+            return;
+
+        _unavailableNoticed = true;
+        var message = unavailable.Pipeline.SecureDesktop
+            ? "The host shows a UAC prompt or the lock screen, which only the Quadrant service can capture. The picture comes back once it closes."
+            : $"{unavailable.Monitor.Output.Name} cannot be captured right now. The picture comes back once it can.";
+        Console.WriteLine($"Session with {Who}: {message}");
+        await connection.Control.SendAsync(new Notice(message), cancellationToken);
+    }
+
+    /// <summary>
+    /// Creates a stream on the monitor as it is now, since it may have moved or changed mode since it was listed. When
+    /// that fails, logs it after <paramref name="log"/> and sends the client <paramref name="failure"/>.
     /// </summary>
     private async Task<SessionStream?> TryCreateStreamAsync(
         AgentMonitor monitor, SessionStream? leaving, string log, Func<string, ControlMessage> failure, CancellationToken cancellationToken)
     {
         try
         {
-            return CreateStream(catalog.Monitors().Find(m => m.Id == monitor.Id) ?? monitor, leaving);
+            var current = catalog.Find(monitor) ?? throw new InvalidOperationException($"{monitor.Output.Name} is no longer attached.");
+            return CreateStream(current, leaving);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -397,22 +613,27 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         }
     }
 
-    /// <summary>Sends the host's cursor whenever it changes.</summary>
-    private async Task CursorLoopAsync(CancellationToken cancellationToken)
-    {
-        var watcher = new CursorWatcher();
-        using var timer = new PeriodicTimer(CursorInterval);
-        while (await timer.WaitForNextTickAsync(cancellationToken))
+    /// <summary>Sends the host's cursor whenever it changes, from a thread of its own that follows the input desktop.</summary>
+    private Task CursorLoopAsync(CancellationToken cancellationToken) => Task.Factory.StartNew(
+        () =>
         {
-            if (!watcher.Poll(out var shape, out var state))
-                continue;
+            using var watcher = new CursorWatcher();
+            while (!cancellationToken.WaitHandle.WaitOne(CursorIntervalMilliseconds))
+            {
+                if (!watcher.Poll(out var shape, out var state))
+                    continue;
 
-            if (shape is not null)
-                await connection.Control.SendAsync(shape, cancellationToken);
+                if (shape is not null)
+                    connection.Control.SendAsync(shape, cancellationToken).AsTask().GetAwaiter().GetResult();
 
-            await connection.Control.SendAsync(state, cancellationToken);
-        }
-    }
+                connection.Control.SendAsync(state, cancellationToken).AsTask().GetAwaiter().GetResult();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+        },
+        cancellationToken,
+        TaskCreationOptions.LongRunning,
+        TaskScheduler.Default);
 
     public void OnInput(ReadOnlySpan<byte> body) => _input?.Apply(body);
 
@@ -501,7 +722,8 @@ internal sealed class ClientSession(HostConnection connection, MonitorCatalog ca
         private int _recoveriesAtLastLine;
 
         public byte Id { get; } = id;
-        public AgentMonitor Monitor { get; } = monitor;
+        /// <summary>Updated when the monitor moves on the desktop, since the mouse maps onto its position.</summary>
+        public AgentMonitor Monitor { get; set; } = monitor;
         public StreamPipeline Pipeline { get; } = pipeline;
         public StreamMonitor Metrics { get; } = metrics;
         public VideoPacketizer Packetizer { get; } = packetizer;

@@ -94,6 +94,9 @@ public sealed unsafe class VideoPresenter : IDisposable
 
     public ID3D11Device Device => _device.Object;
 
+    /// <summary>True once the device is gone (a driver reset, update or crash); only a new presenter recovers.</summary>
+    public bool DeviceLost => DeviceLoss.IsRemoved(_device.Object);
+
     /// <summary>
     /// Prepares for pictures of another size, from a new decoder. Views of the previous decoder's textures are
     /// released, so only pictures decoded after this can be presented.

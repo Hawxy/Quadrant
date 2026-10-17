@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
 using System.Security.Cryptography.X509Certificates;
@@ -46,23 +47,37 @@ public interface IStreamObserver
 /// A connection to one host: authenticates (pairing with a PIN when the host is new), lists the host's monitors,
 /// then streams the chosen ones, each into its own <see cref="StreamView"/>, with the keyboard and mouse going back.
 /// From a window's menu the user can switch it to another monitor, open another monitor, or close it; the session
-/// ends when its last window closes.
+/// ends when its last window closes. When the connection drops, or the host stops answering, the windows keep their
+/// last picture while the session reconnects to the same host, and each shows its monitor again once it is back.
 /// </summary>
 public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
 {
-    private readonly ClientConnection _connection;
+    private static readonly TimeSpan HostSilence = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ReconnectWindow = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan AttemptTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(1);
+
     private readonly RemoteSessionOptions _options;
     private readonly Identity _identity;
     private readonly Lock _lock = new();
     private readonly Dictionary<byte, StreamView> _views = [];
+
+    /// <summary>Windows waiting for their monitor while the session reconnects, by monitor id.</summary>
+    private readonly Dictionary<string, StreamView> _waiting = [];
+
+    /// <summary>The monitor each running stream shows, which a reconnect asks for again.</summary>
+    private readonly Dictionary<byte, string> _active = [];
     private readonly CursorCache _cursors = new();
     private readonly CancellationTokenSource _stop = new();
+    private ClientConnection _connection;
     private ClientMediaChannel? _media;
     private KeyboardRouter? _keyboard;
     private GpuAdapter? _adapter;
     private CursorState _cursor = new(0, true);
+    private IReadOnlyList<MonitorInfo> _monitors;
     private string? _endReason;
     private double _maxMbps;
+    private long _lastPong;
 
     private RemoteSession(ClientConnection connection, RemoteSessionOptions options, Identity identity, IReadOnlyList<MonitorInfo> monitors)
     {
@@ -70,33 +85,40 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         _options = options;
         _identity = identity;
         _maxMbps = options.MaxMbps;
-        Monitors = monitors;
+        _monitors = monitors;
+        Paired = connection.Paired;
     }
 
-    public string HostName => _connection.HostName;
+    public string HostName => Connection.HostName;
 
-    public string HostFingerprint => _connection.HostFingerprint;
+    public string HostFingerprint => Connection.HostFingerprint;
 
-    /// <summary>True when this connection paired with the host.</summary>
-    public bool Paired => _connection.Paired;
+    /// <summary>True when the first connection paired with the host.</summary>
+    public bool Paired { get; }
 
-    public IPEndPoint RemoteEndPoint => _connection.RemoteEndPoint;
+    public IPEndPoint RemoteEndPoint => Connection.RemoteEndPoint;
 
-    public IReadOnlyList<MonitorInfo> Monitors { get; }
+    /// <summary>The host's monitors, as it listed them last.</summary>
+    public IReadOnlyList<MonitorInfo> Monitors => Volatile.Read(ref _monitors);
 
     public ClockSync Clock { get; } = new();
 
     /// <summary>The media channel, once <see cref="RunAsync"/> has started streaming.</summary>
     public ClientMediaChannel? Media => _media;
 
+    /// <summary>Raised with why the connection dropped when the session starts reconnecting, and with null once it is back; any thread.</summary>
+    public event Action<string?>? ConnectionChanged;
+
     public IReadOnlyList<StreamView> Views
     {
         get
         {
             lock (_lock)
-                return [.. _views.Values];
+                return [.. _views.Values, .. _waiting.Values];
         }
     }
+
+    private ClientConnection Connection => Volatile.Read(ref _connection);
 
     /// <summary>The hosts this client has paired with.</summary>
     public static TrustStore PairedHosts(RemoteSessionOptions options) => new(Path.Combine(options.DataDirectory, "hosts.txt"));
@@ -111,17 +133,8 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
             Path.Combine(SecureDirectory.Prepare(options.DataDirectory), "identity.txt"), options.ClientName, StoreLocation.CurrentUser, IdentityRole.Client);
         try
         {
-            var connection = await HostConnector.ConnectAsync(host, identity, PairedHosts(options), options.ClientName, askPin, cancellationToken).ConfigureAwait(false);
-            try
-            {
-                var list = await connection.Control.ReceiveAsync<MonitorList>(cancellationToken).ConfigureAwait(false);
-                return new RemoteSession(connection, options, identity, list.Monitors);
-            }
-            catch
-            {
-                await connection.DisposeAsync().ConfigureAwait(false);
-                throw;
-            }
+            var (connection, monitors) = await OpenAsync(host, identity, options, askPin, cancellationToken).ConfigureAwait(false);
+            return new RemoteSession(connection, options, identity, monitors);
         }
         catch
         {
@@ -130,38 +143,75 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         }
     }
 
+    /// <summary>Connects and authenticates, then waits for the host's monitors, which it sends first.</summary>
+    private static async Task<(ClientConnection Connection, IReadOnlyList<MonitorInfo> Monitors)> OpenAsync(
+        string host, Identity identity, RemoteSessionOptions options, PinPrompt? askPin, CancellationToken cancellationToken)
+    {
+        var connection = await HostConnector.ConnectAsync(host, identity, PairedHosts(options), options.ClientName, askPin, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var list = await connection.Control.ReceiveAsync<MonitorList>(cancellationToken).ConfigureAwait(false);
+            return (connection, list.Monitors);
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
     /// <summary>
-    /// Streams the given monitors until the host ends the session, the connection drops, a window closes, or
-    /// <paramref name="cancellationToken"/> fires. Returns why the session ended.
+    /// Streams the given monitors until the host ends the session, a window closes, the connection drops and does
+    /// not come back, or <paramref name="cancellationToken"/> fires. Returns why the session ended.
     /// </summary>
     public async Task<string> RunAsync(IReadOnlyList<string> monitorIds, IStreamObserver? observer = null, CancellationToken cancellationToken = default)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
         var token = linked.Token;
-        var control = _connection.Control;
-        await control.SendAsync(new StartStreams(monitorIds, (uint)(_options.MaxMbps * 1000), _options.FecPercent, _options.MaxDatagram), token).ConfigureAwait(false);
-        var started = await control.ReceiveAsync<SessionStarted>(token).ConfigureAwait(false);
-        _media = new ClientMediaChannel(RemoteEndPoint.Address, started.MediaPort, started.HostToClientKey, started.ClientToHostKey) { DropRate = _options.DropRate };
-        _media.Start();
-        if (_options.ShowWindows)
-        {
-            var adapters = GpuAdapter.EnumerateHardware();
-            if (adapters.Count == 0)
-                throw new NotSupportedException("This machine has no hardware graphics adapter to decode on.");
-
-            _adapter = adapters[0];
-            foreach (var other in adapters.Skip(1))
-                other.Dispose();
-
-            _keyboard = new KeyboardRouter(_media.Input);
-        }
-
-        var pinger = ClockSync.PingAsync(control, token);
         try
         {
             while (true)
             {
-                var message = await control.ReceiveAsync(token).ConfigureAwait(false);
+                var (reason, reconnect) = await StreamAsync(monitorIds, observer, token).ConfigureAwait(false);
+                if (!reconnect)
+                    return reason;
+
+                HoldViews(reason);
+                if (await ReconnectAsync(reason, token).ConfigureAwait(false) is { } failure)
+                    return failure;
+
+                monitorIds = AvailableMonitors();
+                if (monitorIds.Count == 0)
+                    return "The host no longer has the monitors this session showed.";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return _endReason ?? "Disconnected.";
+        }
+    }
+
+    /// <summary>
+    /// Streams over the current connection until it ends. Returns why, and whether reconnecting may bring it back: not
+    /// when the host said why it ended the session, or when the user did.
+    /// </summary>
+    private async Task<(string Reason, bool Reconnect)> StreamAsync(IReadOnlyList<string> monitorIds, IStreamObserver? observer, CancellationToken token)
+    {
+        using var connectionStop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var stop = connectionStop.Token;
+        var control = Connection.Control;
+        Task? pinger = null, watchdog = null;
+        try
+        {
+            await control.SendAsync(new StartStreams(monitorIds, (uint)(_options.MaxMbps * 1000), _options.FecPercent, _options.MaxDatagram), stop).ConfigureAwait(false);
+            var started = await control.ReceiveAsync<SessionStarted>(stop).ConfigureAwait(false);
+            StartMedia(started);
+            Volatile.Write(ref _lastPong, 0);
+            pinger = ClockSync.PingAsync(control, stop);
+            watchdog = WatchHostAsync(connectionStop);
+            while (true)
+            {
+                var message = await control.ReceiveAsync(stop).ConfigureAwait(false);
                 switch (message)
                 {
                     case StreamStarted stream:
@@ -171,12 +221,16 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
                         EndStream(ended);
                         observer?.OnStreamEnded(ended.StreamId, ended.Reason);
                         break;
+                    case MonitorList list:
+                        Volatile.Write(ref _monitors, list.Monitors);
+                        break;
                     case Notice notice:
                         foreach (var view in Views)
                             view.ShowNotice(notice.Message);
 
                         break;
                     case Pong pong:
+                        Volatile.Write(ref _lastPong, Stopwatch.GetTimestamp());
                         Clock.OnPong(pong.ClientMicros, pong.HostMicros, WireClock.Now);
                         break;
                     case CursorShape shape:
@@ -186,23 +240,160 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
                         ApplyCursor(state);
                         break;
                     case ErrorMessage error:
-                        return $"The host ended the session: {error.Message}";
+                        return ($"The host ended the session: {error.Message}", false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            return ("The host stopped answering.", true);
+        }
+        catch (Exception e) when (e is QuicException or EndOfStreamException or IOException)
+        {
+            return ($"The connection closed: {e.Message}", true);
+        }
+        finally
+        {
+            await connectionStop.CancelAsync().ConfigureAwait(false);
+            if (pinger is not null)
+                await pinger.ConfigureAwait(false);
+
+            if (watchdog is not null)
+                await watchdog.ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Ends the connection when the host has not answered a ping for a while; QUIC alone notices a vanished host only
+    /// after its idle timeout. Starts counting once the host has answered once, since it answers only after its
+    /// streams have started.
+    /// </summary>
+    private async Task WatchHostAsync(CancellationTokenSource connectionStop)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(1000, connectionStop.Token).ConfigureAwait(false);
+                var last = Volatile.Read(ref _lastPong);
+                if (last != 0 && Stopwatch.GetElapsedTime(last) > HostSilence)
+                {
+                    await connectionStop.CancelAsync().ConfigureAwait(false);
+                    return;
                 }
             }
         }
         catch (OperationCanceledException)
         {
-            return _endReason ?? "Disconnected.";
         }
-        catch (Exception e) when (e is QuicException or EndOfStreamException or IOException)
+    }
+
+    /// <summary>Starts the media channel on the first connection, and points it at the new session after a reconnect.</summary>
+    private void StartMedia(SessionStarted started)
+    {
+        if (_media is not null)
         {
-            return $"The connection closed: {e.Message}";
+            _media.Retarget(RemoteEndPoint.Address, started.MediaPort, started.HostToClientKey, started.ClientToHostKey);
+            return;
         }
-        finally
+
+        _media = new ClientMediaChannel(RemoteEndPoint.Address, started.MediaPort, started.HostToClientKey, started.ClientToHostKey) { DropRate = _options.DropRate };
+        _media.Start();
+        if (_options.ShowWindows)
         {
-            await linked.CancelAsync().ConfigureAwait(false);
-            await pinger.ConfigureAwait(false);
+            _adapter = GpuAdapter.FirstHardware();
+            _keyboard = new KeyboardRouter(_media.Input);
         }
+    }
+
+    /// <summary>Keeps every window, with its last picture, waiting for its monitor while the session reconnects.</summary>
+    private void HoldViews(string reason)
+    {
+        StreamView[] held;
+        lock (_lock)
+        {
+            foreach (var (id, view) in _views)
+            {
+                _media?.RemoveStream(id);
+                _waiting[view.Started.MonitorId] = view;
+            }
+
+            _views.Clear();
+            held = [.. _waiting.Values];
+        }
+
+        // The new connection numbers its cursors from the start again.
+        _cursors.Reset();
+        foreach (var view in held)
+        {
+            view.SetHostCursor(0, true);
+            view.ShowNotice($"{reason} Reconnecting...", ReconnectWindow);
+        }
+    }
+
+    /// <summary>Connects to the same host again, without pairing. Returns null once connected, else why it gave up.</summary>
+    private async Task<string?> ReconnectAsync(string reason, CancellationToken token)
+    {
+        ConnectionChanged?.Invoke(reason);
+        var address = RemoteEndPoint.ToString();
+        var fingerprint = HostFingerprint;
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+                attempt.CancelAfter(AttemptTimeout);
+                var (connection, monitors) = await OpenAsync(address, _identity, _options, askPin: null, attempt.Token).ConfigureAwait(false);
+                if (connection.HostFingerprint != fingerprint)
+                {
+                    await connection.DisposeAsync().ConfigureAwait(false);
+                    return $"{reason} Another host now answers at {address}.";
+                }
+
+                Volatile.Write(ref _monitors, monitors);
+                var old = Interlocked.Exchange(ref _connection, connection);
+                await old.DisposeAsync().ConfigureAwait(false);
+                ConnectionChanged?.Invoke(null);
+                return null;
+            }
+            catch (PairingRequiredException)
+            {
+                return $"{reason} The host no longer knows this PC; pair with it again.";
+            }
+            catch (Exception e) when (!token.IsCancellationRequested)
+            {
+                if (Stopwatch.GetElapsedTime(started) > ReconnectWindow)
+                    return $"{reason} Could not reconnect: {(e is OperationCanceledException ? "the host did not answer." : e.Message)}";
+            }
+
+            await Task.Delay(RetryInterval, token).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The monitors to stream again after a reconnect; windows whose monitor the host no longer lists close.</summary>
+    private List<string> AvailableMonitors()
+    {
+        var monitors = Monitors;
+        var ids = new List<string>();
+        var gone = new List<StreamView>();
+        lock (_lock)
+        {
+            foreach (var monitorId in _active.Values)
+            {
+                if (monitors.Any(m => m.Id == monitorId))
+                    ids.Add(monitorId);
+                else if (_waiting.Remove(monitorId, out var view))
+                    gone.Add(view);
+            }
+
+            _active.Clear();
+        }
+
+        foreach (var view in gone)
+            CloseView(view);
+
+        return ids;
     }
 
     /// <summary>Ends <see cref="RunAsync"/>; any thread.</summary>
@@ -212,12 +403,23 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         _stop.Cancel();
     }
 
-    /// <summary>Opens a window for a new stream, or points the waiting window of the stream it replaces at it.</summary>
+    /// <summary>
+    /// Opens a window for a new stream, or shows it in the window of the stream it replaces, or in the window that
+    /// waited for its monitor across a reconnect.
+    /// </summary>
     private void OpenStream(StreamStarted started, IStreamObserver? observer)
     {
         var sinks = new List<IVideoFrameSink>(2);
         if (observer?.OnStreamStarted(started) is { } observed)
             sinks.Add(observed);
+
+        lock (_lock)
+        {
+            if (started.ReplacesStream >= 0)
+                _active.Remove((byte)started.ReplacesStream);
+
+            _active[started.StreamId] = started.MonitorId;
+        }
 
         if (_options.ShowWindows)
         {
@@ -225,7 +427,7 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
             StreamView? view = null;
             lock (_lock)
             {
-                if (started.ReplacesStream >= 0 && _views.Remove((byte)started.ReplacesStream, out view))
+                if ((started.ReplacesStream >= 0 && _views.Remove((byte)started.ReplacesStream, out view)) || _waiting.Remove(started.MonitorId, out view))
                     _views[started.StreamId] = view;
             }
 
@@ -261,9 +463,14 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         lock (_lock)
         {
             if (ended.Replaced)
+            {
                 _views.TryGetValue(ended.StreamId, out view);
+            }
             else
+            {
+                _active.Remove(ended.StreamId);
                 _views.Remove(ended.StreamId, out view);
+            }
         }
 
         if (view is null)
@@ -300,7 +507,7 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         get
         {
             lock (_lock)
-                return _views.Count;
+                return _views.Count + _waiting.Count;
         }
     }
 
@@ -309,7 +516,7 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     {
         try
         {
-            await _connection.Control.SendAsync(message, _stop.Token).ConfigureAwait(false);
+            await Connection.Control.SendAsync(message, _stop.Token).ConfigureAwait(false);
         }
         catch (Exception e) when (e is OperationCanceledException or QuicException or IOException or ObjectDisposedException)
         {
@@ -336,9 +543,17 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         lock (_lock)
         {
             tracked = _views.TryGetValue(id, out var current) && current == view;
-            last = tracked && _views.Count == 1;
-            if (tracked && !last)
-                _views.Remove(id);
+            var waiting = !tracked && _waiting.TryGetValue(view.Started.MonitorId, out var held) && held == view;
+            last = (tracked || waiting) && _views.Count + _waiting.Count == 1;
+            if (!last && (tracked || waiting))
+            {
+                if (tracked)
+                    _views.Remove(id);
+                else
+                    _waiting.Remove(view.Started.MonitorId);
+
+                _active.Remove(id);
+            }
         }
 
         // The last window stays in the list, so ending the session closes it with the rest.
@@ -382,6 +597,8 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
             view.ShowNotice($"Bitrate ceiling {mbps:F0} Mbps");
     }
 
+    void IStreamViewHost.SendSecureAttention() => Send(new SecureAttention());
+
     VideoReassembler.Counters? IStreamViewHost.Counters(byte stream) => _media?.Reassembler(stream)?.Total;
 
     public async ValueTask DisposeAsync()
@@ -390,8 +607,9 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         StreamView[] views;
         lock (_lock)
         {
-            views = [.. _views.Values];
+            views = [.. _views.Values, .. _waiting.Values];
             _views.Clear();
+            _waiting.Clear();
         }
 
         foreach (var view in views)
@@ -403,7 +621,7 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
 
         _keyboard?.Dispose();
         _media?.Dispose();
-        await _connection.DisposeAsync().ConfigureAwait(false);
+        await Connection.DisposeAsync().ConfigureAwait(false);
         _cursors.Dispose();
         _adapter?.Dispose();
 

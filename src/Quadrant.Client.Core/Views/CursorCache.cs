@@ -11,6 +11,9 @@ internal sealed unsafe class CursorCache : IDisposable
     private readonly Lock _lock = new();
     private readonly Dictionary<uint, nint> _cursors = [];
 
+    /// <summary>Cursors of an earlier connection, which a window may still show; destroyed with the cache.</summary>
+    private readonly List<nint> _retired = [];
+
     public void Add(CursorShape shape)
     {
         var cursor = Create(shape);
@@ -79,6 +82,16 @@ internal sealed unsafe class CursorCache : IDisposable
         }
     }
 
+    /// <summary>Forgets every id, as a new connection numbers its cursors from the start again.</summary>
+    public void Reset()
+    {
+        lock (_lock)
+        {
+            _retired.AddRange(_cursors.Values);
+            _cursors.Clear();
+        }
+    }
+
     public void Dispose()
     {
         lock (_lock)
@@ -86,7 +99,11 @@ internal sealed unsafe class CursorCache : IDisposable
             foreach (var cursor in _cursors.Values)
                 PInvoke.DestroyIcon(new HICON(cursor));
 
+            foreach (var cursor in _retired)
+                PInvoke.DestroyIcon(new HICON(cursor));
+
             _cursors.Clear();
+            _retired.Clear();
         }
     }
 }

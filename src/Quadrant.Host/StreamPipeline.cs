@@ -43,12 +43,15 @@ public sealed class StreamPipeline : IDisposable
     private int _state;
     private string? _stopReason;
     private readonly uint _acquireTimeout;
+    private readonly ID3D12Device _device;
+    private volatile bool _deviceLost;
 
     /// <param name="device">A D3D12 device on <paramref name="adapter"/>, shared by every stream on that adapter.</param>
     /// <param name="output">Output index on the adapter (see <see cref="DisplayOutputs"/>).</param>
     public StreamPipeline(GpuAdapter adapter, ID3D12Device device, int output, StreamSettings settings, IStreamSink sink)
     {
         _settings = settings;
+        _device = device;
         _sink = sink;
 
         // One texture more than the frames in flight, so the next image can be prepared while the pipeline is full.
@@ -114,7 +117,19 @@ public sealed class StreamPipeline : IDisposable
     public string? StopReason => Volatile.Read(ref _stopReason);
 
     /// <summary>True when the stream stopped because the monitor changed size; build a new pipeline to continue.</summary>
-    public bool ModeChanged => _capture.SizeChanged;
+    public bool ModeChanged => _capture.ModeChanged;
+
+    /// <summary>True when the stream stopped because its monitor stayed unavailable, as after it was unplugged.</summary>
+    public bool OutputLost => _capture.OutputLost;
+
+    /// <summary>True when the stream failed because the GPU device was lost; every stream on the adapter needs a new device.</summary>
+    public bool DeviceLost => _deviceLost;
+
+    /// <summary>Stopwatch timestamp since which the monitor cannot be captured, or 0 while it can.</summary>
+    public long UnavailableSince => _capture.UnavailableSince;
+
+    /// <summary>The monitor cannot be captured because a desktop this process cannot open has input (a UAC prompt or the lock screen).</summary>
+    public bool SecureDesktop => _capture.SecureDesktop;
 
     /// <summary>Presented desktop images skipped because nothing on the monitor changed.</summary>
     public long UnchangedImages => _capture.UnchangedImages;
@@ -177,9 +192,9 @@ public sealed class StreamPipeline : IDisposable
                 var slot = (int)(index % _inFlight.Length);
                 if (!_capture.TryAcquire(_acquireTimeout, out var captured))
                 {
-                    if (_capture.SizeChanged)
+                    if (_capture.ModeChanged || _capture.OutputLost)
                     {
-                        _stopReason = $"{OutputName} changed mode.";
+                        _stopReason = _capture.ModeChanged ? $"{OutputName} changed mode." : $"{OutputName} is no longer available.";
                         break;
                     }
 
@@ -299,7 +314,11 @@ public sealed class StreamPipeline : IDisposable
 
     private void Fault(Exception e)
     {
-        _stopReason ??= $"{OutputName} failed: {e.Message}";
+        // After a device loss work may fail in other ways first, such as encoder output that does not parse.
+        if (DeviceLoss.IsLost(e) || DeviceLoss.IsRemoved(_device))
+            _deviceLost = true;
+
+        _stopReason ??= _deviceLost ? $"{OutputName}: the GPU device was lost." : $"{OutputName} failed: {e.Message}";
         _stopping = true;
         Volatile.Write(ref _state, (int)StreamState.Faulted);
     }

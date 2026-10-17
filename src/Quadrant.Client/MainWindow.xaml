@@ -244,6 +244,9 @@
                                 <toolkit:SettingsCard Header="The window's menu" Description="Switch or add monitors, metrics, bitrate">
                                     <local:KeyCombo Keys="Ctrl,Alt,Shift,O" />
                                 </toolkit:SettingsCard>
+                                <toolkit:SettingsCard Header="Send Ctrl+Alt+Del to the host">
+                                    <local:KeyCombo Keys="Ctrl,Alt,End" />
+                                </toolkit:SettingsCard>
                                 <toolkit:SettingsCard Header="Disconnect">
                                     <local:KeyCombo Keys="Ctrl,Alt,Shift,Q" />
                                 </toolkit:SettingsCard>

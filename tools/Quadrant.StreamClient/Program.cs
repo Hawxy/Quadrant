@@ -113,8 +113,9 @@ internal static class Program
             }
 
             if (options.Session.ShowWindows)
-                Console.WriteLine("In a stream window, Ctrl+Alt+Shift+F toggles full screen, +M toggles mouse capture, +O opens the menu, +Q disconnects.");
+                Console.WriteLine("In a stream window, Ctrl+Alt+Shift+F toggles full screen, +M toggles mouse capture, +O opens the menu, +Q disconnects; Ctrl+Alt+End sends Ctrl+Alt+Del.");
 
+            session.ConnectionChanged += lost => Console.WriteLine(lost is null ? "Reconnected." : $"{lost} Reconnecting...");
             var observer = new Observer(session, options.OutputDirectory);
             var printer = PrintAsync(observer, session, stop.Token);
             try

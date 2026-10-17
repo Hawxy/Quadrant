@@ -1,3 +1,4 @@
+using Quadrant.Interop;
 using Quadrant.Protocol;
 using Windows.Win32;
 using Windows.Win32.Foundation;
@@ -8,14 +9,16 @@ namespace Quadrant.Input;
 
 /// <summary>
 /// Follows the host's cursor (the one shown on the input desktop) so the client can show the same one. Each distinct
-/// cursor gets an id and its image is read once; the client caches images by id.
+/// cursor gets an id and its image is read once; the client caches images by id. Poll from one thread, which it moves
+/// to the input desktop.
 /// </summary>
-public sealed unsafe class CursorWatcher
+public sealed unsafe class CursorWatcher : IDisposable
 {
     /// <summary>Larger cursors do not fit a control message; the client shows its default cursor for them.</summary>
     private const int MaxPixels = 16_000;
 
     private readonly Dictionary<nint, uint> _ids = [];
+    private readonly InputDesktop _desktop = new();
     private uint _nextId = 1;
     private uint _id;
     private bool _visible;
@@ -28,6 +31,7 @@ public sealed unsafe class CursorWatcher
     public bool Poll(out CursorShape? shape, out CursorState state)
     {
         shape = null;
+        _desktop.Follow();
         var info = new CURSORINFO { cbSize = (uint)sizeof(CURSORINFO) };
         if (!PInvoke.GetCursorInfo(&info))
         {
@@ -119,4 +123,7 @@ public sealed unsafe class CursorWatcher
         fixed (byte* data = bits)
             return PInvoke.GetDIBits(dc, bitmap, 0, (uint)height, data, info, DIB_USAGE.DIB_RGB_COLORS) == height ? bits : null;
     }
+
+    /// <summary>Call once the polling thread has ended.</summary>
+    public void Dispose() => _desktop.Dispose();
 }

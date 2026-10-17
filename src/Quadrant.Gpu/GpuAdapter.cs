@@ -86,6 +86,19 @@ public sealed class GpuAdapter : IDisposable
         return adapters;
     }
 
+    /// <summary>The highest performance hardware adapter; the others are released.</summary>
+    public static GpuAdapter FirstHardware()
+    {
+        var adapters = EnumerateHardware();
+        if (adapters.Count == 0)
+            throw new NotSupportedException("This machine has no hardware graphics adapter.");
+
+        foreach (var other in adapters.Skip(1))
+            other.Dispose();
+
+        return adapters[0];
+    }
+
     private static unsafe string ReadDescription(IDXCoreAdapter adapter)
     {
         adapter.GetPropertySize(DXCoreAdapterProperty.DriverDescription, out var size).ThrowOnError();

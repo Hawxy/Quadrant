@@ -9,7 +9,8 @@ namespace Quadrant.Transport.Media;
 /// The client's side of one session's media: one receive thread that decrypts the host's datagrams, feeds each
 /// stream's <see cref="VideoReassembler"/>, polls them for losses, and sends hello, feedback and recovery datagrams.
 /// Hello goes out every 50 ms until the first datagram arrives, then every second, which keeps the host's view of
-/// the client address (and any NAT mapping) alive. <see cref="Input"/> sends the keyboard and mouse.
+/// the client address (and any NAT mapping) alive. <see cref="Input"/> sends the keyboard and mouse. After a
+/// reconnect, <see cref="Retarget"/> points the channel at the new session.
 /// </summary>
 public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
 {
@@ -18,14 +19,18 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
     private static readonly long FeedbackInterval = Stopwatch.Frequency / 20;
 
     private readonly MediaSocket _socket = new();
-    private readonly SocketAddress _host;
-    private readonly PacketCipher _receiveCipher;
-    private readonly PacketCipher _sendCipher;
     private readonly VideoReassembler?[] _streams = new VideoReassembler?[256];
     private readonly ulong[] _sequence = new ulong[256];
     private readonly byte[] _sendBuffer = new byte[MediaPacket.HeaderLength + FeedbackPacket.HeaderLength + (256 * StreamFeedback.Length) + MediaPacket.TagLength];
     private readonly Thread _thread;
     private readonly Random _drop = new(1);
+
+    /// <summary>Guards the host address, the send cipher and the send buffer, which the receive thread and recovery requests share.</summary>
+    private readonly Lock _sendLock = new();
+    private SocketAddress _host;
+    private PacketCipher _receiveCipher;
+    private PacketCipher _sendCipher;
+    private PacketCipher? _nextReceiveCipher;
     private volatile bool _stopping;
     private long _lastFeedback;
     private long _lastPoll;
@@ -58,6 +63,30 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
 
     public void Start() => _thread.Start();
 
+    /// <summary>
+    /// Sends to and receives from a new session of the host, with its own port and keys, keeping the socket, the
+    /// thread and <see cref="Input"/>. Streams of the old session are dropped. Datagram numbers carry on, so the new
+    /// session's replay check accepts them.
+    /// </summary>
+    public void Retarget(IPAddress host, int port, byte[] hostToClientKey, byte[] clientToHostKey)
+    {
+        for (var i = 0; i < _streams.Length; i++)
+            RemoveStream((byte)i);
+
+        var address = MediaSocket.AddressOf(host, port);
+        lock (_sendLock)
+        {
+            _host = address;
+            _sendCipher.Dispose();
+            _sendCipher = new PacketCipher(clientToHostKey);
+        }
+
+        // The receive thread swaps its cipher itself, so it never opens a datagram with one being disposed.
+        Interlocked.Exchange(ref _nextReceiveCipher, new PacketCipher(hostToClientKey))?.Dispose();
+        Input.Retarget(address, clientToHostKey);
+        Volatile.Write(ref _received, 0);
+    }
+
     /// <summary>Starts reassembling a stream; its sink is called on the receive thread.</summary>
     public VideoReassembler AddStream(byte stream, IVideoFrameSink sink)
     {
@@ -71,12 +100,14 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
     /// <summary>The reassembler of a stream being received, for its statistics.</summary>
     public VideoReassembler? Reassembler(byte stream) => Volatile.Read(ref _streams[stream]);
 
+    /// <summary>Any thread.</summary>
     void IRecoveryRequester.RequestRecovery(byte stream, in RecoveryRequest request)
     {
-        var datagram = _sendBuffer.AsSpan();
-        MediaPacket.WriteHeader(datagram, PacketType.Recovery, stream, _sequence[(byte)PacketType.Recovery]++);
-        request.Write(datagram[MediaPacket.HeaderLength..]);
-        _socket.Send(datagram[.._sendCipher.Seal(datagram, MediaPacket.HeaderLength, RecoveryRequest.Length)], _host);
+        lock (_sendLock)
+        {
+            request.Write(_sendBuffer.AsSpan(MediaPacket.HeaderLength));
+            SealAndSend(PacketType.Recovery, stream, RecoveryRequest.Length);
+        }
     }
 
     private void ReceiveLoop()
@@ -86,6 +117,12 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
         var from = MediaSocket.NewAddress();
         while (!_stopping)
         {
+            if (Volatile.Read(ref _nextReceiveCipher) is not null && Interlocked.Exchange(ref _nextReceiveCipher, null) is { } next)
+            {
+                _receiveCipher.Dispose();
+                _receiveCipher = next;
+            }
+
             var now = Stopwatch.GetTimestamp();
             var helloInterval = Volatile.Read(ref _received) == 0 ? FeedbackInterval : Stopwatch.Frequency;
             if (now - _lastHello >= helloInterval)
@@ -146,31 +183,41 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
     private void SendHello(long now)
     {
         _lastHello = now;
-        var datagram = _sendBuffer.AsSpan();
-        MediaPacket.WriteHeader(datagram, PacketType.Hello, 0, _sequence[(byte)PacketType.Hello]++);
-        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(datagram[MediaPacket.HeaderLength..], WireClock.ToMicros(now));
-        _socket.Send(datagram[.._sendCipher.Seal(datagram, MediaPacket.HeaderLength, sizeof(long))], _host);
+        lock (_sendLock)
+        {
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(_sendBuffer.AsSpan(MediaPacket.HeaderLength), WireClock.ToMicros(now));
+            SealAndSend(PacketType.Hello, 0, sizeof(long));
+        }
     }
 
     private void SendFeedback(long now)
     {
         var interval = now - _lastFeedback;
         _lastFeedback = now;
-        var datagram = _sendBuffer.AsSpan();
-        var body = datagram[MediaPacket.HeaderLength..];
-        var count = 0;
-        for (var i = 0; i < _streams.Length; i++)
+        lock (_sendLock)
         {
-            if (Volatile.Read(ref _streams[i]) is { } reassembler)
-                reassembler.TakeFeedback().Write(body.Slice(FeedbackPacket.HeaderLength + (count++ * StreamFeedback.Length)));
+            var body = _sendBuffer.AsSpan(MediaPacket.HeaderLength);
+            var count = 0;
+            for (var i = 0; i < _streams.Length; i++)
+            {
+                if (Volatile.Read(ref _streams[i]) is { } reassembler)
+                    reassembler.TakeFeedback().Write(body.Slice(FeedbackPacket.HeaderLength + (count++ * StreamFeedback.Length)));
+            }
+
+            if (count == 0)
+                return;
+
+            FeedbackPacket.WriteHeader(body, WireClock.ToMicros(interval), count);
+            SealAndSend(PacketType.Feedback, 0, FeedbackPacket.Length(count));
         }
+    }
 
-        if (count == 0)
-            return;
-
-        FeedbackPacket.WriteHeader(body, WireClock.ToMicros(interval), count);
-        MediaPacket.WriteHeader(datagram, PacketType.Feedback, 0, _sequence[(byte)PacketType.Feedback]++);
-        _socket.Send(datagram[.._sendCipher.Seal(datagram, MediaPacket.HeaderLength, FeedbackPacket.Length(count))], _host);
+    /// <summary>Writes the header and sends the body already in the send buffer, sealed; call under the send lock.</summary>
+    private void SealAndSend(PacketType type, byte stream, int bodyLength)
+    {
+        var datagram = _sendBuffer.AsSpan();
+        MediaPacket.WriteHeader(datagram, type, stream, _sequence[(byte)type]++);
+        _socket.Send(datagram[.._sendCipher.Seal(datagram, MediaPacket.HeaderLength, bodyLength)], _host);
     }
 
     public void Dispose()
@@ -181,7 +228,10 @@ public sealed class ClientMediaChannel : IDisposable, IRecoveryRequester
 
         _socket.Dispose();
         _receiveCipher.Dispose();
-        _sendCipher.Dispose();
+        _nextReceiveCipher?.Dispose();
+        lock (_sendLock)
+            _sendCipher.Dispose();
+
         Input.Dispose();
     }
 }

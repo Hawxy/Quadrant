@@ -21,6 +21,9 @@ internal interface IStreamWindowEvents
 
     /// <summary>Ctrl+Alt+Shift+Q.</summary>
     void OnDisconnectRequested();
+
+    /// <summary>Ctrl+Alt+End, which stands in for Ctrl+Alt+Del as it does in Remote Desktop.</summary>
+    void OnSecureAttentionRequested();
 }
 
 /// <summary>
@@ -446,6 +449,9 @@ internal sealed unsafe class StreamWindow
                 break;
             case 'Q':
                 _events.OnDisconnectRequested();
+                break;
+            case (uint)DirectN.VIRTUAL_KEY.VK_END:
+                _events.OnSecureAttentionRequested();
                 break;
         }
     }

@@ -19,8 +19,8 @@ public sealed class InputSender : IDisposable
 
     private readonly Lock _lock = new();
     private readonly MediaSocket _socket;
-    private readonly SocketAddress _host;
-    private readonly PacketCipher _cipher;
+    private SocketAddress _host;
+    private PacketCipher _cipher;
     private readonly InputEvent[] _events = new InputEvent[InputPacket.MaxEvents];
     private readonly byte[] _keys = new byte[InputPacket.KeyStateLength];
     private readonly byte[] _datagram = new byte[MediaPacket.HeaderLength + InputPacket.MaxLength + MediaPacket.TagLength];
@@ -182,6 +182,24 @@ public sealed class InputSender : IDisposable
         _socket.Send(datagram[.._cipher.Seal(datagram, MediaPacket.HeaderLength, InputPacket.Length(count))], _host);
         _sentThrough = _newest;
         _lastSend = now;
+    }
+
+    /// <summary>
+    /// Sends to a new session of the host from now on. Events are numbered from the start again, so the new session
+    /// does not replay the old one's; keys and buttons held now are not pressed there, and their release is dropped.
+    /// </summary>
+    internal void Retarget(SocketAddress host, byte[] clientToHostKey)
+    {
+        lock (_lock)
+        {
+            _host = host;
+            _cipher.Dispose();
+            _cipher = new PacketCipher(clientToHostKey);
+            _newest = _sentThrough = 0;
+            Array.Clear(_events);
+            Array.Clear(_keys);
+            _buttons = 0;
+        }
     }
 
     public void Dispose()

@@ -8,8 +8,8 @@ namespace Quadrant.Client.Views;
 /// <summary>
 /// Sends every key to the host while one of the session's stream windows is in the foreground, including keys
 /// Windows would act on itself (Alt+Tab, the Windows key, Alt+F4); other windows get their keys as usual. Ctrl+Alt+Shift
-/// with F, M, O or Q is a local shortcut for the stream window instead, and while the window's menu is open its keys
-/// go to the menu.
+/// with F, M, O or Q, and Ctrl+Alt+End, are local shortcuts for the stream window instead, and while the window's menu
+/// is open its keys go to the menu.
 /// </summary>
 internal sealed unsafe class KeyboardRouter : IKeyboardHandler, IDisposable
 {
@@ -50,7 +50,7 @@ internal sealed unsafe class KeyboardRouter : IKeyboardHandler, IDisposable
             return false;
 
         // The host never sees a shortcut's key go down, so the input sender drops its release.
-        if (down && _shift && _control && _alt && virtualKey is 'F' or 'M' or 'O' or 'Q')
+        if (down && _control && _alt && ((_shift && virtualKey is 'F' or 'M' or 'O' or 'Q') || virtualKey == (uint)VIRTUAL_KEY.VK_END))
         {
             window.PostHotkey(virtualKey);
             return true;

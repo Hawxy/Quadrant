@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <ProjectReference Include="..\Quadrant.Interop\Quadrant.Interop.csproj" />
     <ProjectReference Include="..\Quadrant.Protocol\Quadrant.Protocol.csproj" />
     <PackageReference Include="Microsoft.Windows.CsWin32" PrivateAssets="all" />
   </ItemGroup>

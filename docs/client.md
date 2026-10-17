@@ -27,6 +27,7 @@ Each stream has a window thread and a render thread. The media receive thread co
 - **One device per stream.** Each stream has its own D3D11 device, so streams never contend for a device context.
 - **A replaced stream.** When the host replaces a window's stream (the user switched monitor, or the host's mode changed), the window and its render thread stay. The render thread makes a decoder for the new size and shows black until the first picture. Frames still queued from the old stream are dropped, since each frame carries the id of the stream it came from.
 - **Falling behind.** If the render thread falls so far behind that the pool runs out, the view drops frames until the next key frame, which it asks the host for. A decode error flushes the decoder and also asks for a key frame.
+- **A lost device.** When the D3D11 device is lost (a driver reset, update or crash), the render thread enumerates the adapters again. It makes a new presenter and decoder every half second until that works (for up to half a minute), then drops frames until the key frame it asks for.
 
 ## Input
 
@@ -34,7 +35,7 @@ Each stream has a window thread and a render thread. The media receive thread co
   - Keys travel as set-1 scan codes plus an extended flag, and the host injects them by scan code, so the host's keyboard layout applies.
   - Auto-repeat is forwarded as repeated key downs.
   - Injected keys are ignored, so a host on the same machine never loops.
-  - Local shortcuts: Ctrl+Alt+Shift+F toggles full screen, +M toggles mouse capture, +Q disconnects.
+  - Local shortcuts: Ctrl+Alt+Shift+F toggles full screen, +M toggles mouse capture, +Q disconnects. Ctrl+Alt+End sends Ctrl+Alt+Del to the host, as in Remote Desktop, since the real one never leaves this PC.
 - **Mouse.** Normally the window sends absolute positions in the stream's pixels. The host maps those to its virtual desktop through the monitor's position, as normalized SendInput coordinates. Buttons and the wheel come from window messages, and a held button keeps sending outside the window.
   - **Captured mode:** while the window is active and the host hides its cursor (a game owns the mouse), the window clips and hides the local cursor and sends raw relative motion, buttons and wheel from Raw Input. Ctrl+Alt+Shift+M inverts the rule.
   - Keys and buttons stay held when capture changes. Capture waits while a click on the overlay is held.
@@ -58,6 +59,7 @@ Each stream window draws a small overlay over the picture, in the style of Parse
   - Full screen.
   - Switch display ▸ and Add display ▸, listing the host's monitors. A monitor already shown in another window is greyed out.
   - Capture or release the mouse.
+  - Send Ctrl+Alt+Del.
   - Metrics ▸ (off, compact, detailed).
   - Bitrate ▸ (a new ceiling for the whole session).
   - Hide button.
@@ -86,7 +88,9 @@ Each stream window draws a small overlay over the picture, in the style of Parse
 - **Add display** opens another monitor in a new window.
 - **Closing a window** (the title bar, or Close this display) ends just that stream; closing the last window ends the session.
   - The window asks its view to stop rendering, and only then is the window destroyed (finding 4).
-- **A mode change on the host** reaches the client as a replaced stream too, so the window stays where it was.
+- **A mode change on the host** reaches the client as a replaced stream too, so the window stays where it was. So does a monitor that comes back as another output, and a GPU device loss on the host.
+- **The host's monitors change.** The host sends a new list, and the Switch display and Add display menus show it.
+- **The connection drops.** Each window keeps its last picture with a notice while the session reconnects (see [transport.md](transport.md#reconnecting)), and shows its monitor again once it is back. The shell's session card says it is reconnecting.
 
 ## Finding hosts
 
@@ -160,11 +164,11 @@ Loopback on one machine (RTX 5070 Ti), with the host agent and the client tool b
 - Cursors larger than about 126x126 are not forwarded (the client shows its default cursor); animated cursors show their first frame; cursors are not scaled with the picture.
 - SendInput applies the host's pointer acceleration to relative motion, so desktop apps see accelerated motion in captured mode; games reading Raw Input are unaffected.
 - Inject input on its own thread if SendInput ever stalls the host's media receive thread.
-- Input on the secure desktop (UAC, lock screen) waits for Phase 5.
+- Recovery from a lost D3D11 device has not run: D3D11 has no call that removes a device on purpose, so it needs a real driver reset (`dxcap -forcetdr`, elevated).
 - NativeAOT for the WinUI shell has not been tried.
 - Hosting without the shell open needs the service (or the agent started by hand).
 - Turn the service's agent on and off from the shell; it runs as SYSTEM, so this needs the service to accept commands.
 - Click through the overlay with a real mouse and keyboard, including dragging the button in a full-screen window, and the shell's discovery list.
 - Keep showing the last picture while a replaced stream's decoder starts, instead of black, and avoid the frames dropped meanwhile.
 - A submenu that fits on neither side of a narrow window overlaps its parent.
-- Graphs of the metrics over time, as Parsec has; Send Ctrl+Alt+Del waits for the secure desktop (Phase 5).
+- Graphs of the metrics over time, as Parsec has.

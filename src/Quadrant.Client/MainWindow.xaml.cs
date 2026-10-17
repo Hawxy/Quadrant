@@ -364,7 +364,13 @@ public sealed partial class MainWindow : Window
 
             _session = session;
             SessionTitle.Text = $"Streaming from {session.HostName}";
-            SessionDetail.Text = $"{session.RemoteEndPoint}{(session.Paired ? " · paired just now" : "")}";
+            var detail = $"{session.RemoteEndPoint}{(session.Paired ? " · paired just now" : "")}";
+            SessionDetail.Text = detail;
+            session.ConnectionChanged += lost => DispatcherQueue.TryEnqueue(() =>
+            {
+                SessionTitle.Text = lost is null ? $"Streaming from {session.HostName}" : $"Reconnecting to {session.HostName}...";
+                SessionDetail.Text = lost ?? detail;
+            });
             SessionStats.Text = "Starting...";
             SessionPanel.Visibility = Visibility.Visible;
             UpdateButtons();

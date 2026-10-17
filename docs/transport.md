@@ -11,7 +11,7 @@ Phase 2 of the plan. The host agent's `serve` command waits for a client over QU
 | `Quadrant.Host.Agent` | `serve`: one client session at a time. Each selected monitor's `StreamPipeline` sends through a `VideoPacketizer` on its output thread. |
 | `tools/Quadrant.StreamClient` | Pairs, receives, prints per-stream statistics, writes IVF files, and can drop datagrams on purpose. |
 
-The control listener runs in the agent for now. Moving it into the service, so a connection survives agent restarts and session switches, belongs with the secure desktop work in Phase 5.
+The control listener runs in the agent. When the agent restarts (the service moves it to a new console session) or the network drops, the client reconnects by itself and keeps its windows (see [Reconnecting](#reconnecting)). So the listener does not need to outlive the agent, and the media path never has to pass through the service.
 
 ## Connection and pairing
 
@@ -46,6 +46,9 @@ During the session the client can change its streams:
 - `OpenStream` adds a monitor, or replaces a running stream with another monitor.
 - `CloseStream` ends one stream; the session goes on.
 - `SetBitrate` moves the ceiling for all streams together. The rate jumps to it with the next feedback report.
+- `SecureAttention` asks for Ctrl+Alt+Del on the host, which only a service can press (see [host.md](host.md#secure-desktop-and-ctrlaltdel)). The host answers with a `Notice` saying whether it could.
+
+The host sends `MonitorList` again whenever its monitors change during a session (one attached, removed, moved or changed mode). It answers `Ping` at once while it opens or closes streams, which wait their turn on a queue of their own.
 
 The host answers a replacement in order:
 
@@ -53,9 +56,22 @@ The host answers a replacement in order:
 2. It sends `StreamEnded` with `Replaced` set.
 3. It sends `StreamStarted` naming the stream it replaces, and the client points the same window at the new stream.
 
-A restart after a mode change works the same way. Problems that do not end the session, such as a monitor already streaming, come back as a `Notice`.
+A restart after a mode change works the same way, as do a monitor that comes back as another output and a GPU device loss. Problems that do not end the session, such as a monitor already streaming, come back as a `Notice`.
 
-Stream ids go round and come back only after the other 255 have been used, so a late datagram of an old stream does not reach a new one. A reused id carries on from its last datagram number instead of starting at zero, since the header is the AES-GCM nonce and must never repeat under the session's key. The protocol version is 2.
+Stream ids go round and come back only after the other 255 have been used, so a late datagram of an old stream does not reach a new one. A reused id carries on from its last datagram number instead of starting at zero, since the header is the AES-GCM nonce and must never repeat under the session's key. The protocol version is 3.
+
+### Reconnecting
+
+The client treats a closed connection, and a host that has not answered a ping for 5 s, as a drop. The 5 s count starts once the host has answered its first ping. QUIC alone would notice a vanished host only after its 10 s idle timeout. An `ErrorMessage` from the host, or the user disconnecting, ends the session instead.
+
+After a drop, `RemoteSession` keeps every window with its last picture and a notice, and connects to the same address again every second for up to a minute. It does not pair; a host that no longer knows the client, or a different host at that address, ends the session.
+
+Once connected, it asks for the same monitors. Each new stream goes to the window that showed its monitor, and a window whose monitor the host no longer lists closes. The media channel keeps its socket and thread and takes the new session's port and keys (`ClientMediaChannel.Retarget`). Datagram numbers carry on, so the new session's replay check accepts them. Input events are numbered from the start again, so the new session never replays a click from the old one. Cursor ids start again too, so the client forgets its cached cursors.
+
+On the host:
+
+- **The same client connects again.** When a client connects while it still has a session (it lost the connection before the host noticed), the new connection replaces the old session at once instead of being turned away as busy. Clients are matched by certificate fingerprint.
+- **The service stops the agent.** The service does this when it moves the agent to a new console session. The agent then closes its sessions without an `ErrorMessage`, so their clients reconnect to the agent that takes over. Stopped any other way, the agent says it is shutting down, and clients give up.
 
 ## Local network discovery
 
@@ -132,6 +148,7 @@ Loopback on one machine (RTX 5070 Ti; `DISPLAY3` 3440x1440 at 280 Hz, `DISPLAY2`
 | Identities | Both sides create non-exportable keys (the client's in the TPM) and pair and reconnect over QUIC with them (unit test); exporting the private key fails. |
 | Discovery | A browser finds an advertised host within a second and sees its pairing flag change; every browse and resolve call is released (unit test). The agent was found, paired through the discovered address and then listed as paired, JIT and NativeAOT. |
 | Changing streams | Switching a window to the other monitor, adding a monitor in a new window and closing one window each took effect at once on the host, as did a new bitrate ceiling. |
+| Reconnecting | Killing the agent mid-stream: the client noticed after 5 s, and reconnected about 5 s later once a new agent (started 3 s after the kill) was up. It then streamed again at about 250 fps without pairing. Killing the client and starting it again within a second: the host handed the session to the new connection at once. |
 
 ## Findings
 
@@ -152,7 +169,8 @@ Loopback on one machine (RTX 5070 Ti; `DISPLAY3` 3440x1440 at 280 Hz, `DISPLAY2`
 - Run between two machines on a wired LAN and on Wi-Fi, with real congestion, to tune the queue threshold and the recovery timers.
 - Pace large frames: a key frame leaves at line rate as one burst, which a switch or Wi-Fi link may drop.
 - Send tiles as they complete once a driver exposes subregion notifications (Phase 0 finding 7); frames go out whole until then.
-- Move the control listener and pairing into the service (Phase 5), so the shell can show the PIN for the service's host too.
+- Let the shell show the PIN for the service's agent. Its status file is in `%ProgramData%\Quadrant\Host`, which only SYSTEM and Administrators can read, so for now its PIN is only in the agent's log.
+- Reconnect across a change of the host's address: the client reconnects to the address it had, not through discovery.
 - Check which address discovery resolves to between two machines, and on hosts with VPN adapters.
 - Try a TPM key for the host once Schannel can use one for the server side, or when the service runs on a machine-key path that might behave differently.
 - Audio datagrams (Phase 4) reuse the header and key scheme with their own type.

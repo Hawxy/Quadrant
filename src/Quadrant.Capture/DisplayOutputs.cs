@@ -52,7 +52,7 @@ public static class DisplayOutputs
     }
 
     /// <summary>The current refresh rate of a display in hertz, or 0 if unknown.</summary>
-    private static unsafe uint RefreshRateOf(string deviceName)
+    public static unsafe uint RefreshRateOf(string deviceName)
     {
         var mode = new DEVMODEW { dmSize = (ushort)sizeof(DEVMODEW) };
         fixed (char* name = deviceName)

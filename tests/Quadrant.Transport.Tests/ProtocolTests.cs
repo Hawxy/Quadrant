@@ -25,6 +25,7 @@ public class ProtocolTests
             new OpenStream("0:1", ReplacesStream: -1),
             new CloseStream(4),
             new SetBitrate(80_000),
+            new SecureAttention(),
             new Notice("busy"),
             new Ping(123),
             new Pong(123, -456),

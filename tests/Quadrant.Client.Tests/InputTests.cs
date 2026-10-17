@@ -107,6 +107,36 @@ public class InputTests
         await Assert.That(relative.Sum(i => i.Anonymous.mi.dy)).IsEqualTo(10);
     }
 
+    [Test]
+    public async Task After_a_reconnect_the_new_session_gets_only_new_input()
+    {
+        using var oldHost = new MediaSocket();
+        using var newHost = new MediaSocket();
+        using var socket = new MediaSocket();
+        var oldKey = PacketCipher.NewKey();
+        var newKey = PacketCipher.NewKey();
+        using var cipher = new PacketCipher(newKey);
+        using var sender = new InputSender(socket, MediaSocket.AddressOf(IPAddress.Loopback, oldHost.Port), oldKey);
+        var host = new Host();
+
+        sender.Key(KeyA, down: true);
+        sender.Key(KeyA, down: false);
+        sender.Button(MouseButton.Left, down: true);
+        sender.Retarget(MediaSocket.AddressOf(IPAddress.Loopback, newHost.Port), newKey);
+        sender.Key(KeyB, down: true);
+        sender.Button(MouseButton.Left, down: false);
+
+        var buffer = new byte[2048];
+        var from = MediaSocket.NewAddress();
+        int length;
+        while ((length = newHost.Receive(buffer, from, 200_000)) > 0)
+            Deliver(buffer.AsSpan(0, length), cipher, host);
+
+        // The old session's key presses are not replayed, and the button held across the reconnect is neither pressed nor released.
+        await Assert.That(host.Keys()).IsEqualTo("down 30");
+        await Assert.That(host.Inputs.Count(i => i.type == INPUT_TYPE.INPUT_MOUSE)).IsEqualTo(0);
+    }
+
     private static void Deliver(Span<byte> datagram, PacketCipher cipher, Host host)
     {
         if (MediaPacket.TryReadHeader(datagram, out var type, out _, out _) && type == PacketType.Input)

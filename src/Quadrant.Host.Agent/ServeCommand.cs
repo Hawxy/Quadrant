@@ -38,6 +38,9 @@ internal sealed class ServeOptions
     public double MinMbps = 2;
     public EncoderOptions Encoder = new();
 
+    /// <summary>Seconds into each session after which the GPU devices are removed, to test recovery; 0 for never.</summary>
+    public int RemoveDeviceAfter;
+
     /// <summary>The agent the service starts runs as SYSTEM and keeps its identity on the machine; one started by hand keeps its own.</summary>
     public static bool IsSystem
     {
@@ -59,7 +62,7 @@ internal sealed class ServeOptions
 internal static class ServeCommand
 {
     private const string Usage =
-        "Options: --port N (control; media uses N+1) --data DIR --pairing auto|on|off --input on|off|log --discovery on|off --name NAME --max-mbps N (all streams) --min-mbps N " +
+        "Options: --port N (control; media uses N+1) --data DIR --pairing auto|on|off --input on|off|log --discovery on|off --name NAME --max-mbps N (all streams) --min-mbps N --remove-device-after SECONDS (test) " +
         EncoderOptions.Usage + " " + AgentLifetime.Usage;
 
     public static int Execute(ReadOnlySpan<string> args)
@@ -140,12 +143,14 @@ internal static class ServeCommand
     private static async Task ServeAsync(
         HostListener listener, MonitorCatalog catalog, MediaSocket media, PairingWindow pairing, ServeOptions options, AgentLifetime lifetime, Action<string?> clientChanged)
     {
+        HostConnection? next = null;
         while (!lifetime.IsStopping)
         {
             HostConnection connection;
             try
             {
-                connection = await listener.AcceptAsync(lifetime.Token);
+                connection = next ?? await listener.AcceptAsync(lifetime.Token);
+                next = null;
             }
             catch (OperationCanceledException)
             {
@@ -160,13 +165,17 @@ internal static class ServeCommand
 
                 clientChanged(connection.ClientName);
                 using var busy = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-                var turnAway = TurnAwayAsync(listener, busy.Token);
-                await new ClientSession(connection, catalog, media, options, lifetime).RunAsync();
+                using var takenOver = new CancellationTokenSource();
+                var turnAway = TurnAwayAsync(listener, connection.ClientFingerprint, takenOver, busy.Token);
+                await new ClientSession(connection, catalog, media, options, lifetime, takenOver.Token).RunAsync();
                 await busy.CancelAsync();
-                await turnAway;
+                next = await turnAway;
                 clientChanged(null);
             }
         }
+
+        if (next is not null)
+            await next.DisposeAsync();
     }
 
     /// <summary>Prints when pairing opens or closes, and each attempt's PIN.</summary>
@@ -232,20 +241,35 @@ internal static class ServeCommand
         return advertiser;
     }
 
-    /// <summary>The host streams to one client at a time; others are told so while a session runs.</summary>
-    private static async Task TurnAwayAsync(HostListener listener, CancellationToken cancellationToken)
+    /// <summary>
+    /// The host streams to one client at a time; others are told so while a session runs. The same client connecting
+    /// again, as it does when it lost the connection before the host noticed, ends the session and is returned to be
+    /// served next.
+    /// </summary>
+    private static async Task<HostConnection?> TurnAwayAsync(HostListener listener, string fingerprint, CancellationTokenSource takeOver, CancellationToken cancellationToken)
     {
         try
         {
             while (true)
             {
-                await using var other = await listener.AcceptAsync(cancellationToken);
-                Console.WriteLine($"Turned away {other.ClientName} ({other.RemoteEndPoint}): another client is connected.");
-                await other.Control.SendErrorAsync("The host is streaming to another client.");
+                var other = await listener.AcceptAsync(cancellationToken);
+                if (other.ClientFingerprint == fingerprint)
+                {
+                    Console.WriteLine($"{other.ClientName} connected again from {other.RemoteEndPoint}; its new connection replaces the session.");
+                    await takeOver.CancelAsync();
+                    return other;
+                }
+
+                await using (other)
+                {
+                    Console.WriteLine($"Turned away {other.ClientName} ({other.RemoteEndPoint}): another client is connected.");
+                    await other.Control.SendErrorAsync("The host is streaming to another client.");
+                }
             }
         }
         catch (OperationCanceledException)
         {
+            return null;
         }
     }
 
@@ -262,6 +286,7 @@ internal static class ServeCommand
                 case "--name": parsed.HostName = value; return true;
                 case "--max-mbps": parsed.MaxMbps = double.Parse(value, inv); return true;
                 case "--min-mbps": parsed.MinMbps = double.Parse(value, inv); return true;
+                case "--remove-device-after": parsed.RemoveDeviceAfter = int.Parse(value, inv); return true;
                 case "--pairing" when Enum.TryParse<PairingMode>(value, ignoreCase: true, out var mode) && Enum.IsDefined(mode): parsed.Pairing = mode; return true;
                 case "--discovery" when value is "on" or "off": parsed.Discovery = value == "on"; return true;
                 case "--input" when Enum.TryParse<InputMode>(value, ignoreCase: true, out var input) && Enum.IsDefined(input): parsed.Input = input; return true;

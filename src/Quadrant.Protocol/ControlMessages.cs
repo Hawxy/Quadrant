@@ -16,6 +16,7 @@ public enum ControlType : ushort
     OpenStream = 15,
     CloseStream = 16,
     SetBitrate = 17,
+    SecureAttention = 18,
     Ping = 20,
     Pong = 21,
     Error = 30,
@@ -30,7 +31,7 @@ public enum ControlType : ushort
 /// </summary>
 public abstract record ControlMessage
 {
-    public const ushort ProtocolVersion = 2;
+    public const ushort ProtocolVersion = 3;
 
     /// <summary>Upper bound on one message, so a peer cannot make the other side buffer without limit.</summary>
     public const int MaxLength = 64 * 1024;
@@ -66,6 +67,7 @@ public abstract record ControlMessage
             ControlType.OpenStream => new OpenStream(reader.ReadString(), (short)reader.ReadUInt16()),
             ControlType.CloseStream => new CloseStream(reader.ReadByte()),
             ControlType.SetBitrate => new SetBitrate(reader.ReadUInt32()),
+            ControlType.SecureAttention => new SecureAttention(),
             ControlType.Ping => new Ping(reader.ReadInt64()),
             ControlType.Pong => new Pong(reader.ReadInt64(), reader.ReadInt64()),
             ControlType.Error => new ErrorMessage(reader.ReadString()),
@@ -148,7 +150,7 @@ public sealed record MonitorInfo(string Id, string Name, uint Width, uint Height
     public string Mode => $"{Width}×{Height}, {RefreshMilliHertz / 1000.0:F0} Hz";
 }
 
-/// <summary>Host to client after authentication: the monitors the client can stream.</summary>
+/// <summary>Host to client after authentication: the monitors the client can stream. Sent again when they change during a session.</summary>
 public sealed record MonitorList(IReadOnlyList<MonitorInfo> Monitors) : ControlMessage
 {
     public override ControlType Type => ControlType.MonitorList;
@@ -280,6 +282,16 @@ public sealed record SetBitrate(uint MaxBitrateKbps) : ControlMessage
     public override ControlType Type => ControlType.SetBitrate;
 
     protected override void WriteFields(ControlWriter writer) => writer.WriteUInt32(MaxBitrateKbps);
+}
+
+/// <summary>Client to host: press Ctrl+Alt+Del on the host, which only Windows itself can do.</summary>
+public sealed record SecureAttention : ControlMessage
+{
+    public override ControlType Type => ControlType.SecureAttention;
+
+    protected override void WriteFields(ControlWriter writer)
+    {
+    }
 }
 
 /// <summary>Client to host, for clock offset and round-trip time.</summary>

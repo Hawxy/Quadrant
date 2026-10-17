@@ -6,22 +6,31 @@ namespace Quadrant.Host.Agent;
 /// <summary>
 /// What ends an agent run: Ctrl+C, the service's named stop event, the agent's own stop event (which the app on
 /// this PC signals), or the service process exiting. The app starts the agent so that Windows ends it with the app. The agent's own pair event asks it to open pairing. Also sends
-/// output to a log file when the agent runs without a console.
+/// output to a log file when the agent runs without a console, and holds the service's event for Ctrl+Alt+Del.
 /// </summary>
 internal sealed class AgentLifetime : IDisposable
 {
-    public const string Usage = "--log FILE --stop-event NAME --supervisor PID";
+    public const string Usage = "--log FILE --stop-event NAME --sas-event NAME --supervisor PID";
 
     private readonly CancellationTokenSource _cancellation = new();
     private readonly List<EventWaitHandle> _events = [];
+    private volatile bool _stoppedByService;
 
     public string? LogFile { get; set; }
 
     public string? StopEvent { get; set; }
 
+    public string? SasEventName { get; set; }
+
     public int Supervisor { get; set; }
 
     public bool IsStopping => _cancellation.IsCancellationRequested;
+
+    /// <summary>The service stopped the agent, or went away: it moves the agent when the console session changes, so clients should reconnect.</summary>
+    public bool StoppedByService => _stoppedByService;
+
+    /// <summary>Signalled to have the service press Ctrl+Alt+Del, which only a service can; null when no service started the agent.</summary>
+    public EventWaitHandle? SecureAttention { get; private set; }
 
     /// <summary>The app on this PC asked for pairing to open; raised on a background thread.</summary>
     public event Action? PairRequested;
@@ -61,6 +70,7 @@ internal sealed class AgentLifetime : IDisposable
         {
             case "--log": LogFile = value; return true;
             case "--stop-event": StopEvent = value; return true;
+            case "--sas-event": SasEventName = value; return true;
             case "--supervisor": Supervisor = int.Parse(value, System.Globalization.CultureInfo.InvariantCulture); return true;
             default: return false;
         }
@@ -89,12 +99,18 @@ internal sealed class AgentLifetime : IDisposable
         if (StopEvent is not null)
             _events.Add(EventWaitHandle.OpenExisting(StopEvent));
 
+        if (SasEventName is not null)
+            SecureAttention = EventWaitHandle.OpenExisting(SasEventName);
+
         var handles = _events.ToArray<WaitHandle>();
         new Thread(() =>
         {
-            while (WaitHandle.WaitAny(handles) == 0)
+            int signalled;
+            while ((signalled = WaitHandle.WaitAny(handles)) == 0)
                 PairRequested?.Invoke();
 
+            // The third event is the service's.
+            _stoppedByService = signalled == 2;
             Stop();
         }) { IsBackground = true, Name = "Control events" }.Start();
 
@@ -104,6 +120,7 @@ internal sealed class AgentLifetime : IDisposable
             if (!SafeProcessHandle.TryOpen(Supervisor, out var supervisor))
             {
                 Console.WriteLine("The service that started the agent has exited; stopping.");
+                _stoppedByService = true;
                 Stop();
                 return;
             }
@@ -114,6 +131,7 @@ internal sealed class AgentLifetime : IDisposable
                     supervisor.WaitForExit();
 
                 Console.WriteLine("The service that started the agent exited; stopping.");
+                _stoppedByService = true;
                 Stop();
             }) { IsBackground = true, Name = "Supervisor watch" }.Start();
         }
@@ -127,6 +145,7 @@ internal sealed class AgentLifetime : IDisposable
     public void Dispose()
     {
         _cancellation.Dispose();
+        SecureAttention?.Dispose();
         foreach (var handle in _events)
             handle.Dispose();
     }

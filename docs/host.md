@@ -1,6 +1,6 @@
 # Host: stream pipeline, agent and service
 
-Phase 1 of the plan. Until the virtual display driver phase, the host streams its existing monitors.
+Phases 1 and 5 of the plan: the pipeline, and keeping it running through secure desktops, mode changes and GPU resets. Until the virtual display driver phase, the host streams its existing monitors.
 
 ## Components
 
@@ -48,6 +48,46 @@ The shell turns hosting on and off with the agent started by the user (see [clie
 - **Events.** Every agent opens two named events in its session, `Local\Quadrant.Host.Stop.<pid>` and `Local\Quadrant.Host.Pair.<pid>`. Signalling the first stops the agent as Ctrl+C would; the second opens pairing.
 - **Addresses.** `serve` prints the addresses this PC can be reached at, with their adapter, local network first.
 
+## Robustness
+
+### Secure desktop and Ctrl+Alt+Del
+
+UAC prompts and the lock screen show on the secure desktop (Winlogon), not the user's (Default). Desktop Duplication, SendInput and GetCursorInfo reach only the desktop that has input, and only from a thread on it. `InputDesktop` (in `Quadrant.Interop`) moves a thread there with `OpenInputDesktop` and `SetThreadDesktop`. It checks the desktop's name on every call and moves the thread only when the name changes. Three threads follow the input desktop:
+
+- **Capture.** When the duplication is lost (as it is when the desktop switches), the capture thread follows the input desktop and opens it again. A stream that starts while the secure desktop has input opens its duplication later in the same way.
+- **Input.** The media receive thread follows before every SendInput.
+- **Cursor.** The cursor is polled on a thread of its own rather than the thread pool.
+
+Only SYSTEM can open the secure desktop, which is why the service starts the agent with its own SYSTEM token. An agent started by hand (or by the shell) runs as the user. While the secure desktop has input, it cannot capture or inject: the picture freezes, and the client gets a notice that only the Quadrant service can show that screen. The stream resumes when the prompt closes.
+
+Ctrl+Alt+Del cannot be injected as keys. A client asks for it with `SecureAttention`, and the agent signals an event that the service created for it (`--sas-event`). The service calls `SendSAS`, which works only from a service, and only when the "Disable or enable software Secure Attention Sequence" policy allows services (`SoftwareSASGeneration` 1 or 3 under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`). The installer is to set it (Phase 7). The agent reads the policy and tells the client when it is off, or when no service started the agent.
+
+### Mode and monitor changes
+
+`DdaCapture` reopens a lost duplication, then compares the mode:
+
+- **Same size and refresh rate** (HDR toggled, a full-screen game, a desktop switch): the stream goes on.
+- **Another size or refresh rate:** the pipeline stops with `ModeChanged`.
+- **No duplication for 3 s,** for a reason other than a secure desktop or a disconnected session: the pipeline stops with `OutputLost`, as after the monitor was unplugged.
+
+Either way, the session looks the monitor up again by device name, since output indexes shift when monitors come and go. If it is there, a new stream replaces the old one in the same client window. If it is gone, the stream ends and the client's window closes.
+
+Every 2 s the session lists the monitors. When they changed, running streams take the new desktop positions for mouse mapping, and the client gets the new list.
+
+### GPU device loss
+
+A driver reset, update or crash removes the D3D12 device, which every stream on the adapter shares. A pipeline that fails checks `GetDeviceRemovedReason` and the error code (`DeviceLoss`), and reports `DeviceLost`. The session then:
+
+1. Ends every stream, telling the client each is being replaced.
+2. Releases the devices and adapters, and enumerates the adapters again every half second (for up to 30 s) until each monitor is back and its device can be created.
+3. Starts each stream again in its client window.
+
+The new devices must not share anything with the old: D3D12 hands out one device per adapter while any reference to it lives, so every old stream is disposed before the catalog enumerates again. `serve --remove-device-after N` removes the devices N seconds into each session (`ID3D12Device5::RemoveDevice`), to test this.
+
+### Sessions that end unexpectedly
+
+When the service moves the agent to a new console session, the agent stops without telling its client the host is shutting down. The client then reconnects to the new agent, and a client that reconnects before the host noticed it was gone takes over its old session (see [transport.md](transport.md#reconnecting)). While a stream starts or the GPU recovers, the host still answers pings, so the client does not mistake it for gone.
+
 ## Measurements
 
 RTX 5070 Ti, 3440x1440 at 280 Hz (`DISPLAY3`) plus 1440x2560 at 144 Hz (`DISPLAY2`), CBR 30 Mbps per stream, pipeline depth 2. The main monitor showed a full-screen page redrawing every refresh.
@@ -58,6 +98,7 @@ RTX 5070 Ti, 3440x1440 at 280 Hz (`DISPLAY3`) plus 1440x2560 at 144 Hz (`DISPLAY
 | Two streams at once | The 280 Hz stream keeps 280 fps at p50 3.5 ms; the second stream's frames queue behind it on the encoder (finding 13), p50 5.1 ms |
 | Service in console mode | Starts the agent, restarts it within about a second after it is killed, and the agent stops itself when the service exits |
 | NativeAOT | Agent and service publish without warnings; the AOT agent streams with 0 bytes allocated per second |
+| GPU device loss (`--remove-device-after 4`, two streams) | Both pipelines reported the loss; within a second both streams restarted on new devices in the same client windows, each with one key frame, and the 280 Hz stream returned to full rate |
 
 ## Findings
 
@@ -68,5 +109,11 @@ RTX 5070 Ti, 3440x1440 at 280 Hz (`DISPLAY3`) plus 1440x2560 at 144 Hz (`DISPLAY
 ## Open items
 
 - Cap each stream at its client's refresh rate and flush the last pending change when updates stop, so slightly changing monitors do not take encoder time at the composition rate.
-- Run the agent as a real service (needs an elevated install) and check the session move and the SYSTEM token path.
+- Run the agent as a real service (needs an elevated install) and check the session move and the SYSTEM token path. With it, check by hand:
+  - a UAC prompt and the lock screen, seen and answered from the client;
+  - Ctrl+Alt+Del from the client, with the policy on and off;
+  - a user switch, where the client should follow the agent into the new session.
+- Check by hand on a real display: a resolution change, a refresh rate change, HDR on and off, and unplugging and plugging a monitor during a session.
+- A real driver reset (`dxcap -forcetdr`, elevated) on both sides. On the host, removing the D3D12 device leaves the capture's D3D11 device alone, while a real reset loses both.
+- A rotated monitor: Desktop Duplication hands out the image unrotated, and the stream does not rotate it yet.
 - Media Foundation encode fallback for adapters without D3D12 AV1, fed from the D3D12 converter through a shared texture.
