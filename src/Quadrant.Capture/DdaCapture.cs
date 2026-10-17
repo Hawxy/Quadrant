@@ -18,6 +18,7 @@ public sealed unsafe class DdaCapture : IDisposable
 {
     private const int WaitTimeout = unchecked((int)0x887A0027);
     private const int AccessLost = unchecked((int)0x887A0026);
+    private const int InvalidCall = unchecked((int)0x887A0001);
     private const int AccessDenied = unchecked((int)0x80070005);
     private const int DxgiAccessDenied = unchecked((int)0x887A002B);
     private const int NotCurrentlyAvailable = unchecked((int)0x887A0022);
@@ -189,7 +190,8 @@ public sealed unsafe class DdaCapture : IDisposable
         if (hr == WaitTimeout)
             return false;
 
-        if (hr == AccessLost)
+        // A duplication that lost access while a frame was held reports the frame as unreleased instead.
+        if (hr == AccessLost || hr == InvalidCall)
         {
             CloseDuplication();
             return false;
@@ -223,7 +225,10 @@ public sealed unsafe class DdaCapture : IDisposable
         finally
         {
             ComInterop.Release(resource);
-            DxgiVtable.ReleaseFrame(_duplicationPtr);
+
+            // A desktop switch, such as to the lock screen, between acquiring and releasing loses the duplication.
+            if (DxgiVtable.ReleaseFrame(_duplicationPtr) == AccessLost)
+                CloseDuplication();
         }
     }
 
