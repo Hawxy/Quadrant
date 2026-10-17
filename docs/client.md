@@ -37,6 +37,7 @@ Each stream has a window thread and a render thread. The media receive thread co
   - Local shortcuts: Ctrl+Alt+Shift+F toggles full screen, +M toggles mouse capture, +Q disconnects.
 - **Mouse.** Normally the window sends absolute positions in the stream's pixels. The host maps those to its virtual desktop through the monitor's position, as normalized SendInput coordinates. Buttons and the wheel come from window messages, and a held button keeps sending outside the window.
   - **Captured mode:** while the window is active and the host hides its cursor (a game owns the mouse), the window clips and hides the local cursor and sends raw relative motion, buttons and wheel from Raw Input. Ctrl+Alt+Shift+M inverts the rule.
+  - Keys and buttons stay held when capture changes. Capture waits while a click on the overlay is held.
 - **Delivery.** `InputSender` numbers events and puts the newest 16 in every datagram, so losing one datagram loses nothing. Each datagram also carries the full key and button state after its newest event.
   - The host skips events it already applied. It then presses or releases whatever disagrees with that state, so a longer loss cannot leave a key stuck.
   - The latest datagram is repeated 10 ms after a change, then every 50 ms while anything is held and every 500 ms otherwise.
@@ -145,6 +146,7 @@ Loopback on one machine (RTX 5070 Ti), with the host agent and the client tool b
 6. **Releasing the decoder's picture at the start of each decode call left nothing to redraw** when the call produced no picture, and redrawing the overlay crashed. The decoder now keeps its newest picture until a newer one, a flush or disposal replaces it, and the view redraws from it.
 7. **Schannel cannot use a TPM key for the server side of TLS** (transport finding 9), so only the client's key is in the TPM.
 8. **A press and its release can go to different places.** A click outside the open menu closes it, so the release finds the menu gone. The window now sends each release wherever its press went. The input sender and the host also drop the release of a key or button the host never saw pressed.
+9. **Combinations such as Shift+Enter lost their modifier.** Windows hides the host's cursor as the user types, which turns mouse capture on, and a change of capture released everything held. With Shift released on the host, Enter arrived alone. Capture changes now leave keys and buttons held.
 
 ## Open items
 

@@ -365,17 +365,27 @@ internal sealed unsafe class StreamWindow
         }
         else
         {
-            InputPacket.SetDown(ref _hostButtons, button, false);
-            _input.Button(button, false);
+            HostButton(button, false);
         }
 
-        // Keep receiving the mouse while a button is held, even outside the window.
+        HoldMouse();
+        UpdateCapture();
+        ApplyCursor();
+    }
+
+    private void HostButton(MouseButton button, bool down)
+    {
+        InputPacket.SetDown(ref _hostButtons, button, down);
+        _input.Button(button, down);
+    }
+
+    /// <summary>Keeps receiving the mouse while a button is held, even outside the window.</summary>
+    private void HoldMouse()
+    {
         if ((_hostButtons | _overlayButtons) != 0)
             PInvoke.SetCapture(_hwnd);
         else
             PInvoke.ReleaseCapture();
-
-        ApplyCursor();
     }
 
     private void RawMouse(LPARAM lParam)
@@ -412,10 +422,13 @@ internal sealed unsafe class StreamWindow
     private void RawButton(uint flags, uint down, uint up, MouseButton button)
     {
         if ((flags & down) != 0)
-            _input.Button(button, true);
+            HostButton(button, true);
 
         if ((flags & up) != 0)
-            _input.Button(button, false);
+            HostButton(button, false);
+
+        if ((flags & (down | up)) != 0)
+            HoldMouse();
     }
 
     private void Hotkey(uint virtualKey)
@@ -456,16 +469,16 @@ internal sealed unsafe class StreamWindow
 
     /// <summary>
     /// Captures the mouse while the window is active and the host hides its cursor, unless inverted by the user, and
-    /// never while the overlay's menu is open, so the menu can be clicked.
+    /// never while the overlay's menu is open or holds a button, so the menu can be clicked. Keys and host buttons
+    /// stay held across the change: the host hides its cursor as the user types, and a game may as a button drags.
     /// </summary>
     private void UpdateCapture()
     {
-        var capture = _active && CapturesMouse && !_overlay.MenuOpen;
+        var capture = _active && CapturesMouse && !_overlay.MenuOpen && _overlayButtons == 0;
         if (capture == _captured)
             return;
 
         _captured = capture;
-        _input.ReleaseAll();
         UpdateClip();
         ApplyCursor();
     }
