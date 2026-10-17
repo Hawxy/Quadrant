@@ -10,7 +10,7 @@ namespace Quadrant.Host.Agent;
 /// </summary>
 internal sealed class AgentLifetime : IDisposable
 {
-    public const string Usage = "--log FILE --stop-event NAME --sas-event NAME --supervisor PID";
+    public const string Usage = "--log FILE --stop-event NAME --pair-event NAME --sas-event NAME --supervisor PID";
 
     private readonly CancellationTokenSource _cancellation = new();
     private readonly List<EventWaitHandle> _events = [];
@@ -19,6 +19,9 @@ internal sealed class AgentLifetime : IDisposable
     public string? LogFile { get; set; }
 
     public string? StopEvent { get; set; }
+
+    /// <summary>The service's event that opens pairing, for the app at the console, which cannot open the agent's own.</summary>
+    public string? PairEvent { get; set; }
 
     public string? SasEventName { get; set; }
 
@@ -70,6 +73,7 @@ internal sealed class AgentLifetime : IDisposable
         {
             case "--log": LogFile = value; return true;
             case "--stop-event": StopEvent = value; return true;
+            case "--pair-event": PairEvent = value; return true;
             case "--sas-event": SasEventName = value; return true;
             case "--supervisor": Supervisor = int.Parse(value, System.Globalization.CultureInfo.InvariantCulture); return true;
             default: return false;
@@ -92,12 +96,16 @@ internal sealed class AgentLifetime : IDisposable
             Stop();
         };
 
-        // The service stops the agent by signalling its own named event, the app on this PC by signalling the agent's.
-        var pair = new EventWaitHandle(false, EventResetMode.AutoReset, LocalHost.PairEventName(Environment.ProcessId));
-        _events.Add(pair);
+        // The app on this PC signals the agent's own events; the service signals the ones it passed in.
+        _events.Add(new EventWaitHandle(false, EventResetMode.AutoReset, LocalHost.PairEventName(Environment.ProcessId)));
+        if (PairEvent is not null)
+            _events.Add(EventWaitHandle.OpenExisting(PairEvent));
+
+        var pairEvents = _events.Count;
         _events.Add(new EventWaitHandle(false, EventResetMode.ManualReset, LocalHost.StopEventName(Environment.ProcessId)));
-        if (StopEvent is not null)
-            _events.Add(EventWaitHandle.OpenExisting(StopEvent));
+        var serviceStop = StopEvent is null ? null : EventWaitHandle.OpenExisting(StopEvent);
+        if (serviceStop is not null)
+            _events.Add(serviceStop);
 
         if (SasEventName is not null)
             SecureAttention = EventWaitHandle.OpenExisting(SasEventName);
@@ -106,11 +114,10 @@ internal sealed class AgentLifetime : IDisposable
         new Thread(() =>
         {
             int signalled;
-            while ((signalled = WaitHandle.WaitAny(handles)) == 0)
+            while ((signalled = WaitHandle.WaitAny(handles)) < pairEvents)
                 PairRequested?.Invoke();
 
-            // The third event is the service's.
-            _stoppedByService = signalled == 2;
+            _stoppedByService = handles[signalled] == serviceStop;
             Stop();
         }) { IsBackground = true, Name = "Control events" }.Start();
 

@@ -4,14 +4,17 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
 using Quadrant.Interop;
+using Quadrant.Transport.Hosting;
+using Quadrant.Transport.Security;
 
 namespace Quadrant.Host.Service;
 
 /// <summary>
 /// Keeps one agent running in the session at the console: starts it, restarts it with backoff when it exits, and moves
-/// it when the console session changes (user switching, remote session takeover).
+/// it when the console session changes (user switching, remote session takeover). As a service, it runs the agent only
+/// while hosting is on, and the app at the console steers it through <see cref="HostServicePipe"/>.
 /// </summary>
-internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, IConfiguration configuration) : BackgroundService
+internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, IConfiguration configuration) : BackgroundService, IHostServiceHandler
 {
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(30);
@@ -19,17 +22,65 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
     // An agent that ran this long counts as healthy, so the next restart waits only the minimum backoff.
     private static readonly TimeSpan HealthyRun = TimeSpan.FromSeconds(30);
 
+    private readonly SemaphoreSlim _wake = new(0);
+    private readonly Lock _lock = new();
+    private bool _hosting = true;
+    private Agent? _agent;
+    private string? _failure;
+    private DateTimeOffset? _failedAt;
+
+    public ServiceStatus Status()
+    {
+        int? agent;
+        ServiceStatus status;
+        lock (_lock)
+        {
+            agent = _agent?.ProcessId;
+            status = new ServiceStatus(_hosting, null, _failure, _failedAt);
+        }
+
+        // The agent's own status, read outside the lock so the supervisor never waits on the file.
+        return agent is not null && LocalHost.ReadStatus(LocalHost.MachineDataDirectory) is { } reported && reported.ProcessId == agent
+            ? status with { Agent = reported }
+            : status;
+    }
+
+    public void AllowPairing()
+    {
+        lock (_lock)
+            _agent?.AllowPairing();
+    }
+
+    public void SetHosting(bool hosting)
+    {
+        lock (_lock)
+        {
+            if (_hosting == hosting)
+                return;
+
+            _hosting = hosting;
+            new ServiceSettings { Hosting = hosting }.Save();
+        }
+
+        Log.HostingChanged(logger, hosting);
+        _wake.Release();
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var asService = WindowsServiceHelpers.IsWindowsService();
         var launch = new AgentLaunch(
-            configuration["Agent:Path"] ?? Path.Combine(AppContext.BaseDirectory, "Quadrant.Host.Agent.exe"),
+            configuration["Agent:Path"] ?? Path.Combine(AppContext.BaseDirectory, LocalHost.AgentExecutable),
             configuration["Agent:Arguments"] ?? "run",
-            configuration["Agent:LogDirectory"] ?? Path.Combine(AppContext.BaseDirectory, "logs"),
+            configuration["Agent:LogDirectory"] ?? (asService ? SecureDirectory.Prepare(HostService.LogDirectory) : Path.Combine(AppContext.BaseDirectory, "logs")),
             asService);
 
+        // From a console, for development, the agent always runs and no app steers it.
+        if (asService)
+            _hosting = ServiceSettings.Load().Hosting;
+
         Log.Supervising(logger, launch.Path, asService ? "service" : "console");
-        Agent? agent = null;
+        await using var pipe = asService ? new HostServicePipe(this, SessionProcess.ActiveConsoleSession, e => Log.PipeFailed(logger, e)) : null;
         var backoff = PollInterval;
         var nextStart = 0L;
         try
@@ -37,32 +88,47 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
             while (!stoppingToken.IsCancellationRequested)
             {
                 var session = asService ? SessionProcess.ActiveConsoleSession() : SessionProcess.SessionOf(Environment.ProcessId);
-                if (agent is not null)
+                bool hosting;
+                lock (_lock)
+                    hosting = _hosting;
+
+                if (_agent is { } agent)
                 {
                     if (agent.HasExited)
                     {
                         Log.AgentExited(logger, agent.ProcessId, agent.ExitCode);
+                        var reason = LocalHost.ExitReason(agent.LogFile, agent.ExitCode);
+                        lock (_lock)
+                        {
+                            _failure = reason;
+                            _failedAt = DateTimeOffset.Now;
+                        }
+
                         backoff = agent.Uptime >= HealthyRun ? PollInterval : backoff;
-                        agent.Dispose();
-                        agent = null;
+                        Release(agent);
                     }
-                    else if (agent.Session != session)
+                    else if (agent.Session != session || !hosting)
                     {
-                        Log.SessionChanged(logger, agent.Session, session);
+                        if (hosting)
+                            Log.SessionChanged(logger, agent.Session, session);
+
                         agent.Stop();
-                        agent.Dispose();
-                        agent = null;
+                        Log.AgentStopped(logger, agent.ProcessId);
+                        Release(agent);
                         backoff = PollInterval;
                         nextStart = 0;
                     }
                 }
 
-                if (agent is null && session is { } current && Stopwatch.GetTimestamp() >= nextStart)
+                if (_agent is null && hosting && session is { } current && Stopwatch.GetTimestamp() >= nextStart)
                 {
                     try
                     {
-                        agent = Agent.Start(launch, current);
-                        Log.AgentStarted(logger, agent.ProcessId, current, agent.LogFile);
+                        var started = Agent.Start(launch, current);
+                        lock (_lock)
+                            _agent = started;
+
+                        Log.AgentStarted(logger, started.ProcessId, current, started.LogFile);
                     }
                     catch (Exception e)
                     {
@@ -73,7 +139,7 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
                     backoff = TimeSpan.FromTicks(Math.Min(backoff.Ticks * 2, MaxBackoff.Ticks));
                 }
 
-                await Task.Delay(PollInterval, stoppingToken);
+                await _wake.WaitAsync(PollInterval, stoppingToken);
             }
         }
         catch (OperationCanceledException)
@@ -81,12 +147,22 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
         }
         finally
         {
-            if (agent is not null)
+            if (_agent is { } agent)
             {
                 agent.Stop();
                 Log.AgentStopped(logger, agent.ProcessId);
-                agent.Dispose();
+                Release(agent);
             }
+        }
+    }
+
+    /// <summary>Forgets the agent under the lock, so a request on the pipe never signals a disposed event.</summary>
+    private void Release(Agent agent)
+    {
+        lock (_lock)
+        {
+            _agent = null;
+            agent.Dispose();
         }
     }
 
@@ -109,6 +185,12 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
 
         [LoggerMessage(LogLevel.Error, "Cannot start the agent")]
         public static partial void StartFailed(ILogger logger, Exception exception);
+
+        [LoggerMessage(LogLevel.Information, "The app turned hosting {Hosting}")]
+        public static partial void HostingChanged(ILogger logger, bool hosting);
+
+        [LoggerMessage(LogLevel.Error, "Cannot create the control pipe")]
+        public static partial void PipeFailed(ILogger logger, Exception exception);
     }
 }
 
@@ -116,8 +198,8 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
 internal sealed record AgentLaunch(string Path, string Arguments, string LogDirectory, bool AsService);
 
 /// <summary>
-/// A running agent process, the named event that asks it to stop, and, as a service, the event through which it asks
-/// for Ctrl+Alt+Del, which only a service can press.
+/// A running agent process and the named event that asks it to stop; as a service, also the event that opens its
+/// pairing and the one through which it asks for Ctrl+Alt+Del, which only a service can press.
 /// </summary>
 internal sealed class Agent : IDisposable
 {
@@ -125,14 +207,16 @@ internal sealed class Agent : IDisposable
 
     private readonly Process _process;
     private readonly EventWaitHandle _stop;
+    private readonly EventWaitHandle? _pair;
     private readonly EventWaitHandle? _secureAttention;
     private readonly RegisteredWaitHandle? _secureAttentionWait;
     private readonly long _started = Stopwatch.GetTimestamp();
 
-    private Agent(Process process, EventWaitHandle stop, EventWaitHandle? secureAttention, uint session, string logFile)
+    private Agent(Process process, EventWaitHandle stop, EventWaitHandle? pair, EventWaitHandle? secureAttention, uint session, string logFile)
     {
         _process = process;
         _stop = stop;
+        _pair = pair;
         _secureAttention = secureAttention;
         Session = session;
         LogFile = logFile;
@@ -163,11 +247,13 @@ internal sealed class Agent : IDisposable
         var stop = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
         var sasName = $"Global\\QuadrantAgentSas-{id}";
         var secureAttention = launch.AsService ? new EventWaitHandle(false, EventResetMode.AutoReset, sasName) : null;
+        var pairName = $"Global\\QuadrantAgentPair-{id}";
+        var pair = launch.AsService ? new EventWaitHandle(false, EventResetMode.AutoReset, pairName) : null;
         try
         {
             var arguments = $"{launch.Arguments} --log \"{logFile}\" --stop-event {eventName} --supervisor {Environment.ProcessId}";
-            if (secureAttention is not null)
-                arguments += $" --sas-event {sasName}";
+            if (launch.AsService)
+                arguments += $" --sas-event {sasName} --pair-event {pairName}";
 
             var directory = System.IO.Path.GetDirectoryName(launch.Path)!;
             Process process;
@@ -181,15 +267,19 @@ internal sealed class Agent : IDisposable
                     ?? throw new InvalidOperationException($"{launch.Path} did not start.");
             }
 
-            return new Agent(process, stop, secureAttention, session, logFile);
+            return new Agent(process, stop, pair, secureAttention, session, logFile);
         }
         catch
         {
             stop.Dispose();
+            pair?.Dispose();
             secureAttention?.Dispose();
             throw;
         }
     }
+
+    /// <summary>Asks the agent to open pairing; only a service's agent listens.</summary>
+    public void AllowPairing() => _pair?.Set();
 
     /// <summary>Asks the agent to stop and waits for it, ending it after a timeout.</summary>
     public void Stop()
@@ -204,6 +294,7 @@ internal sealed class Agent : IDisposable
         _process.Dispose();
         _secureAttentionWait?.Unregister(null);
         _secureAttention?.Dispose();
+        _pair?.Dispose();
         _stop.Dispose();
     }
 }

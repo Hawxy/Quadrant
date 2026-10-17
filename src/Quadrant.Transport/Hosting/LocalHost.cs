@@ -1,8 +1,8 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Text.Json;
 using System.Text.Json.Serialization;
+using Quadrant.Core.IO;
 using Quadrant.Transport.Control;
 
 namespace Quadrant.Transport.Hosting;
@@ -22,6 +22,8 @@ public static class LocalHost
 {
     public const string AgentProcessName = "Quadrant.Host.Agent";
 
+    public const string AgentExecutable = AgentProcessName + ".exe";
+
     private const string StatusFile = "status.json";
 
     /// <summary>The data directory of an agent started by a user, by hand or from the app.</summary>
@@ -36,30 +38,34 @@ public static class LocalHost
     /// <summary>Signalled to open pairing.</summary>
     public static string PairEventName(int processId) => $@"Local\Quadrant.Host.Pair.{processId}";
 
-    public static void WriteStatus(string dataDirectory, HostStatus status)
-    {
-        var path = Path.Combine(dataDirectory, StatusFile);
-        var temporary = path + ".tmp";
-        File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(status, HostStatusJson.Default.HostStatus));
-        File.Move(temporary, path, overwrite: true);
-    }
+    public static void WriteStatus(string dataDirectory, HostStatus status) =>
+        JsonFile.Save(Path.Combine(dataDirectory, StatusFile), status, HostStatusJson.Default.HostStatus);
 
     /// <summary>The status the agent last wrote, or null when there is none; the agent may have exited since.</summary>
-    public static HostStatus? ReadStatus(string dataDirectory)
+    public static HostStatus? ReadStatus(string dataDirectory) => JsonFile.Load(Path.Combine(dataDirectory, StatusFile), HostStatusJson.Default.HostStatus);
+
+    public static void DeleteStatus(string dataDirectory) => File.Delete(Path.Combine(dataDirectory, StatusFile));
+
+    /// <summary>Why an agent that was not asked to stop exited: the last line of its log, or its exit code.</summary>
+    public static string ExitReason(string logFile, int exitCode) =>
+        LastLogLine(logFile) is { } line ? $"The host exited: {line}" : $"The host exited with code {exitCode}.";
+
+    /// <summary>The last line of a log that is not part of a stack trace; only the log's end is read, since agents log every second.</summary>
+    private static string? LastLogLine(string logFile)
     {
+        const int Tail = 16 * 1024;
         try
         {
-            // Sharing delete as well lets the agent replace the file while it is read.
-            using var file = new FileStream(Path.Combine(dataDirectory, StatusFile), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            return JsonSerializer.Deserialize(file, HostStatusJson.Default.HostStatus);
+            using var file = new FileStream(logFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            file.Seek(Math.Max(0, file.Length - Tail), SeekOrigin.Begin);
+            using var reader = new StreamReader(file);
+            return reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault(l => !l.StartsWith("at ", StringComparison.Ordinal) && !l.StartsWith("---", StringComparison.Ordinal));
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return null;
         }
     }
-
-    public static void DeleteStatus(string dataDirectory) => File.Delete(Path.Combine(dataDirectory, StatusFile));
 
     /// <summary>
     /// This PC's IPv4 addresses that another PC could connect to, with their adapter's name. Adapters with a default

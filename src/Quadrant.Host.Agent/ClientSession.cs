@@ -306,7 +306,7 @@ internal sealed class ClientSession(
         if (lifetime.SecureAttention is not { } sas)
             return "Ctrl+Alt+Del needs the host to run as the Quadrant service.";
 
-        if (!SecureAttentionPolicy.AllowsServices)
+        if (!Interop.SecureAttention.ServicesAllowed)
             return "The host's policy does not let services press Ctrl+Alt+Del (Disable or enable software Secure Attention Sequence).";
 
         Console.WriteLine($"Session with {Who}: Ctrl+Alt+Del.");

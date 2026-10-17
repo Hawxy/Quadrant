@@ -179,7 +179,7 @@
                 <ScrollViewer x:Name="HostPage" Grid.Row="1" Visibility="Collapsed">
                     <StackPanel MaxWidth="1040" Padding="36,24,36,36" Spacing="4">
                         <TextBlock Style="{StaticResource PageTitleStyle}" Text="Share this PC" />
-                        <TextBlock Style="{StaticResource PageSubtitleStyle}" Text="Let your other PCs stream this PC's monitors, with keyboard and mouse, while Quadrant is open here." />
+                        <TextBlock x:Name="HostSubtitle" Style="{StaticResource PageSubtitleStyle}" Text="Let your other PCs stream this PC's monitors, with keyboard and mouse, while Quadrant is open here." />
 
                         <toolkit:SettingsCard x:Name="HostingCard" Margin="0,8,0,0" Header="Let other PCs connect to this one" HeaderIcon="{ui:FontIcon Glyph=&#xE72D;}">
                             <ToggleSwitch
@@ -188,6 +188,20 @@
                                 OffContent="Off"
                                 OnContent="On"
                                 Toggled="OnHostingToggled" />
+                        </toolkit:SettingsCard>
+
+                        <toolkit:SettingsCard
+                            x:Name="InstallServiceCard"
+                            Description="Lets your other PCs answer UAC prompts, Windows Security dialogs and the lock screen, press Ctrl+Alt+Del, and connect while Quadrant is closed. Needs an administrator once."
+                            Header="Install the Quadrant service"
+                            HeaderIcon="{ui:FontIcon Glyph=&#xE7EF;}"
+                            Visibility="Collapsed">
+                            <Button x:Name="InstallServiceButton" Click="OnInstallServiceClick">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xEA18;" FontSize="14" />
+                                    <TextBlock Text="Install" />
+                                </StackPanel>
+                            </Button>
                         </toolkit:SettingsCard>
 
                         <StackPanel x:Name="HostDetails" Spacing="4" Visibility="Collapsed">
@@ -210,6 +224,35 @@
                                     </toolkit:SettingsCard>
                                 </toolkit:SettingsExpander.Items>
                             </toolkit:SettingsExpander>
+                        </StackPanel>
+
+                        <StackPanel x:Name="ServiceSection" Spacing="4" Visibility="Collapsed">
+                            <TextBlock Style="{StaticResource SectionHeaderStyle}" Text="Quadrant service" />
+                            <toolkit:SettingsCard
+                                x:Name="UpdateServiceCard"
+                                Description="This copy of Quadrant has a newer host than the one the service runs."
+                                Header="Update the service"
+                                HeaderIcon="{ui:FontIcon Glyph=&#xE895;}"
+                                Visibility="Collapsed">
+                                <Button x:Name="UpdateServiceButton" Click="OnUpdateServiceClick">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xEA18;" FontSize="14" />
+                                        <TextBlock Text="Update" />
+                                    </StackPanel>
+                                </Button>
+                            </toolkit:SettingsCard>
+                            <toolkit:SettingsCard
+                                x:Name="ServiceCard"
+                                Description="Runs as SYSTEM, so other PCs can see and answer UAC prompts and the lock screen. Removing it shares this PC only while Quadrant is open, and not at those screens."
+                                Header="Installed"
+                                HeaderIcon="{ui:FontIcon Glyph=&#xE7EF;}">
+                                <Button x:Name="RemoveServiceButton" Click="OnRemoveServiceClick">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xEA18;" FontSize="14" />
+                                        <TextBlock Text="Remove" />
+                                    </StackPanel>
+                                </Button>
+                            </toolkit:SettingsCard>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>

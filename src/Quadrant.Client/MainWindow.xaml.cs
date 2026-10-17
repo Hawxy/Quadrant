@@ -11,6 +11,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Quadrant.Interop;
 using Quadrant.Protocol;
 using Quadrant.Transport.Control;
 using Quadrant.Transport.Discovery;
@@ -34,16 +35,18 @@ public sealed partial class MainWindow : Window
     private readonly ClientSettings _settings = ClientSettings.Load();
     private readonly DispatcherQueueTimer _statsTimer;
     private readonly HostBrowser _browser = new();
-    private readonly LocalAgent _agent = new();
     private readonly DispatcherQueueTimer _hostTimer;
     private readonly ObservableCollection<HostEntry> _hosts = [];
     private readonly bool _ready;
     private int _refreshQueued;
     private RemoteSession? _session;
-    private HostStatus? _hostStatus;
+    private IHostControl _host;
+    private HostView _view = new(HostingState.Off, null);
     private PairingAttempt? _shownAttempt;
     private bool _updatingSwitch;
-    private bool _stoppingHost;
+    private bool _changingHost;
+    private bool _serviceBusy;
+    private bool _refreshing;
     private string _addresses = "";
     private long _addressesAt;
 
@@ -72,14 +75,22 @@ public sealed partial class MainWindow : Window
         _browser.Lost += _ => QueueRefresh();
         RefreshHosts();
 
+        _host = ServiceHost.IsInstalled() ? new ServiceHost() : new LocalAgent(_settings);
+        try
+        {
+            _host.Resume();
+        }
+        catch (Exception e) when (IsHostError(e))
+        {
+            Show(InfoBarSeverity.Error, $"Could not start sharing this PC: {e.Message}");
+        }
+
         _hostTimer = DispatcherQueue.CreateTimer();
         _hostTimer.Interval = TimeSpan.FromSeconds(1);
-        _hostTimer.Tick += (_, _) => UpdateHosting();
+        _hostTimer.Tick += (_, _) => _ = RefreshHostingAsync();
         _hostTimer.Start();
-        if (_settings.Hosting && _agent.Check().State == HostingState.Off)
-            StartHost();
-
-        UpdateHosting();
+        _ = RefreshHostingAsync();
+        _ = CheckServiceUpdateAsync();
         _ready = true;
     }
 
@@ -95,78 +106,203 @@ public sealed partial class MainWindow : Window
 
     private async void OnHostingToggled(object sender, RoutedEventArgs e)
     {
-        if (_updatingSwitch)
-            return;
-
-        _settings.Hosting = HostingSwitch.IsOn;
-        _settings.Save();
-        if (HostingSwitch.IsOn)
-        {
-            StartHost();
-        }
-        else
-        {
-            _stoppingHost = true;
-            HostingSwitch.IsEnabled = false;
-            HostingCard.Description = "Stopping...";
-            await _agent.StopAsync(_hostStatus);
-            _stoppingHost = false;
-        }
-
-        UpdateHosting();
+        if (!_updatingSwitch)
+            await SetHostingAsync(HostingSwitch.IsOn);
     }
 
-    private void OnPairClick(object sender, RoutedEventArgs e)
-    {
-        if (_hostStatus is { } status)
-            LocalAgent.AllowPairing(status);
-    }
-
-    private void StartHost()
+    private async void OnPairClick(object sender, RoutedEventArgs e)
     {
         try
         {
-            _agent.Start(_settings.AgentPath);
+            await _host.AllowPairingAsync();
         }
-        catch (Exception e) when (e is FileNotFoundException or Win32Exception or IOException or UnauthorizedAccessException)
+        catch (HostServiceException ex)
         {
-            _settings.Hosting = false;
-            _settings.Save();
-            Show(InfoBarSeverity.Error, $"Could not start sharing this PC: {e.Message}");
+            Show(InfoBarSeverity.Error, $"Could not allow pairing: {ex.Message}");
+        }
+
+        await RefreshHostingAsync();
+    }
+
+    private async Task SetHostingAsync(bool hosting)
+    {
+        _changingHost = true;
+        HostingSwitch.IsEnabled = false;
+        HostingCard.Description = hosting ? "Starting..." : "Stopping...";
+        try
+        {
+            await _host.SetHostingAsync(hosting);
+        }
+        catch (Exception e) when (IsHostError(e))
+        {
+            Show(InfoBarSeverity.Error, $"Could not turn sharing {(hosting ? "on" : "off")}: {e.Message}");
+        }
+        finally
+        {
+            _changingHost = false;
+        }
+
+        await RefreshHostingAsync();
+    }
+
+    private static bool IsHostError(Exception e) => e is HostServiceException or Win32Exception or TimeoutException or IOException or UnauthorizedAccessException;
+
+    private async void OnInstallServiceClick(object sender, RoutedEventArgs e)
+    {
+        var allowCtrlAltDel = new CheckBox { Content = "Let other PCs press Ctrl+Alt+Del (turns on the Windows policy that allows services to)", IsChecked = true };
+        var content = new StackPanel
+        {
+            Spacing = 12,
+            Children =
+            {
+                Wrapped("Windows asks for an administrator next. The service installs to Program Files and shares this PC as SYSTEM, so your other PCs can answer UAC prompts and the lock screen."),
+                Wrapped("It is a new host to your other PCs, so each one pairs with it once."),
+                allowCtrlAltDel,
+            },
+        };
+        if (!await ConfirmAsync("Install the Quadrant service?", content, "Install", ContentDialogButton.Primary))
+            return;
+
+        var hosting = _view.State is HostingState.Starting or HostingState.Running;
+        if (!await RunServiceSetupAsync("Installing the Quadrant service...", () => ServiceHost.InstallAsync(allowCtrlAltDel.IsChecked == true), "install"))
+            return;
+
+        // Both hosts listen on the same ports, so this app's own agent stops before the service's starts.
+        await SwitchHostAsync(new ServiceHost(), hosting);
+        Show(InfoBarSeverity.Success, "The Quadrant service is installed. Your other PCs pair with it once, since it is a new host to them.");
+    }
+
+    private async void OnUpdateServiceClick(object sender, RoutedEventArgs e)
+    {
+        if (!await RunServiceSetupAsync("Updating the Quadrant service...", () => ServiceHost.InstallAsync(allowCtrlAltDel: false), "update"))
+            return;
+
+        UpdateServiceCard.Visibility = Visibility.Collapsed;
+        Show(InfoBarSeverity.Success, "The Quadrant service is up to date.");
+    }
+
+    private async void OnRemoveServiceClick(object sender, RoutedEventArgs e)
+    {
+        var content = Wrapped("This PC is then shared only while Quadrant is open, and your other PCs cannot answer UAC prompts or the lock screen. Its pairings stay, for if you install it again.");
+        if (!await ConfirmAsync("Remove the Quadrant service?", content, "Remove", ContentDialogButton.Close))
+            return;
+
+        var hosting = _view.State is HostingState.Starting or HostingState.Running;
+        if (!await RunServiceSetupAsync("Removing the Quadrant service...", ServiceHost.UninstallAsync, "remove"))
+            return;
+
+        await SwitchHostAsync(new LocalAgent(_settings), hosting);
+        Show(InfoBarSeverity.Success, "The Quadrant service is removed.");
+    }
+
+    /// <summary>Hands sharing over to <paramref name="next"/>, stopping the current host first and turning the next on when <paramref name="hosting"/>.</summary>
+    private async Task SwitchHostAsync(IHostControl next, bool hosting)
+    {
+        if (!_host.IsService)
+            await SetHostingAsync(false);
+
+        _host = next;
+        if (hosting)
+            await SetHostingAsync(true);
+        else
+            await RefreshHostingAsync();
+    }
+
+    /// <summary>Runs the service's install or uninstall as an administrator; false when it failed or the user declined.</summary>
+    private async Task<bool> RunServiceSetupAsync(string busy, Func<Task<int?>> setup, string action)
+    {
+        _serviceBusy = true;
+        ShowHosting(_view);
+        Show(InfoBarSeverity.Informational, busy);
+        try
+        {
+            switch (await setup())
+            {
+                case 0:
+                    Message.IsOpen = false;
+                    return true;
+                case null:
+                    Message.IsOpen = false;
+                    return false;
+                default:
+                    Show(InfoBarSeverity.Error, $"Could not {action} the Quadrant service. Why is in install.log in {HostService.LogDirectory}, which administrators can read.");
+                    return false;
+            }
+        }
+        catch (Win32Exception e)
+        {
+            Show(InfoBarSeverity.Error, $"Could not {action} the Quadrant service: {e.Message}");
+            return false;
+        }
+        finally
+        {
+            _serviceBusy = false;
+            ShowHosting(_view);
         }
     }
 
-    /// <summary>Shows whether this PC hosts, how to reach it, and the PIN while another PC pairs; once a second.</summary>
-    private void UpdateHosting()
+    /// <summary>Offers to update the service when the app's Host folder has another build of it.</summary>
+    private async Task CheckServiceUpdateAsync()
     {
-        if (_stoppingHost)
+        var update = _host.IsService && await Task.Run(ServiceHost.NeedsUpdate);
+        UpdateServiceCard.Visibility = update ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>Asks the host for its state, then shows it; once a second, and after every change.</summary>
+    private async Task RefreshHostingAsync()
+    {
+        if (_refreshing)
             return;
 
-        if (_agent.TakeFailure() is { } failure)
+        _refreshing = true;
+        HostView view;
+        try
         {
-            _settings.Hosting = false;
-            _settings.Save();
-            Show(InfoBarSeverity.Error, $"{failure} The full log is {LocalAgent.LogFile}.");
+            view = await _host.CheckAsync();
+        }
+        finally
+        {
+            _refreshing = false;
         }
 
-        var (state, status) = _agent.Check();
-        if (status?.Fingerprint != _hostStatus?.Fingerprint)
+        if (!_changingHost)
+            ShowHosting(view);
+    }
+
+    /// <summary>Shows whether this PC hosts, how to reach it, and the PIN while another PC pairs.</summary>
+    private void ShowHosting(HostView view)
+    {
+        if (view.Failure is { } failure)
+            Show(InfoBarSeverity.Error, failure);
+
+        var service = _host.IsService;
+        var status = view.Status;
+        if (status?.Fingerprint != _view.Status?.Fingerprint)
             QueueRefresh();
 
-        _hostStatus = status;
+        _view = view;
         _updatingSwitch = true;
-        HostingSwitch.IsOn = state != HostingState.Off;
-        HostingSwitch.IsEnabled = state != HostingState.Elsewhere;
+        HostingSwitch.IsOn = view.State is HostingState.Starting or HostingState.Running;
+        HostingSwitch.IsEnabled = view.State is not (HostingState.Elsewhere or HostingState.Unavailable) && !_serviceBusy;
         _updatingSwitch = false;
+        InstallServiceButton.IsEnabled = UpdateServiceButton.IsEnabled = RemoveServiceButton.IsEnabled = !_serviceBusy;
 
-        HostBadge.Visibility = state == HostingState.Running ? Visibility.Visible : Visibility.Collapsed;
-        HostingCard.Description = state switch
+        HostBadge.Visibility = view.State == HostingState.Running ? Visibility.Visible : Visibility.Collapsed;
+        HostingCard.Description = view.Detail ?? view.State switch
         {
-            HostingState.Running => status!.Client is { } client ? $"On. {client} is streaming this PC." : "On. Other PCs can connect while Quadrant is open here.",
+            HostingState.Running when status!.Client is { } client => $"On. {client} is streaming this PC.",
+            HostingState.Running when service => "On. Other PCs can connect, also at UAC prompts and the lock screen.",
+            HostingState.Running => "On. Other PCs can connect while Quadrant is open here.",
             HostingState.Starting => "Starting...",
-            HostingState.Elsewhere => "The Quadrant service, or a host with another data folder, is sharing this PC. Its PIN and addresses are in its log.",
+            HostingState.Elsewhere => "A Quadrant host started by hand, with another data folder, is sharing this PC. Its PIN and addresses are in its log.",
+            _ when service => "Off. Turn this on, and your other PCs can connect, even while Quadrant is closed.",
             _ => "Off. Turn this on, and your other PCs can connect while Quadrant is open here.",
         };
+        HostSubtitle.Text = service
+            ? "Let your other PCs stream this PC's monitors, with keyboard and mouse, through the Quadrant service."
+            : "Let your other PCs stream this PC's monitors, with keyboard and mouse, while Quadrant is open here.";
+        InstallServiceCard.Visibility = service ? Visibility.Collapsed : Visibility.Visible;
+        ServiceSection.Visibility = service ? Visibility.Visible : Visibility.Collapsed;
         HostDetails.Visibility = status is null ? Visibility.Collapsed : Visibility.Visible;
         if (status is not null)
             ShowHostDetails(status);
@@ -300,16 +436,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ForgetAsync(RecentHost host)
     {
-        var dialog = new ContentDialog
-        {
-            XamlRoot = Content.XamlRoot,
-            Title = $"Forget {host.Name}?",
-            Content = new TextBlock { Text = "Connecting to it again will need a new PIN from it.", TextWrapping = TextWrapping.Wrap },
-            PrimaryButtonText = "Forget",
-            CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Close,
-        };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        if (!await ConfirmAsync($"Forget {host.Name}?", Wrapped("Connecting to it again will need a new PIN from it."), "Forget", ContentDialogButton.Close))
             return;
 
         // Forgetting also removes the pairing, so the next connection asks for a PIN again.
@@ -333,7 +460,7 @@ public sealed partial class MainWindow : Window
     {
         SaveSettings();
         _hostTimer.Stop();
-        _agent.StopOwned();
+        _host.Close();
         _browser.Dispose();
         _session?.Disconnect("The app closed.");
     }
@@ -565,7 +692,7 @@ public sealed partial class MainWindow : Window
         var nearby = _browser.Hosts;
         var entries = _settings.Hosts.Select(h => HostEntry.Paired(h, nearby.FirstOrDefault(n => n.Fingerprint == h.Fingerprint))).ToList();
         entries.AddRange(nearby
-            .Where(n => n.Fingerprint != _hostStatus?.Fingerprint && !_settings.Hosts.Any(h => h.Fingerprint == n.Fingerprint))
+            .Where(n => n.Fingerprint != _view.Status?.Fingerprint && !_settings.Hosts.Any(h => h.Fingerprint == n.Fingerprint))
             .OrderBy(n => n.Name, StringComparer.CurrentCultureIgnoreCase)
             .Select(HostEntry.Found));
 
@@ -604,6 +731,23 @@ public sealed partial class MainWindow : Window
     }
 
     private static T Resource<T>(string key) => (T)Application.Current.Resources[key];
+
+    private static TextBlock Wrapped(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap };
+
+    /// <summary>Asks before doing something with a dialog of Primary and Cancel; true when the user chose Primary.</summary>
+    private async Task<bool> ConfirmAsync(string title, UIElement content, string primary, ContentDialogButton defaultButton)
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = title,
+            Content = content,
+            PrimaryButtonText = primary,
+            CloseButtonText = "Cancel",
+            DefaultButton = defaultButton,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
 
     private static void Copy(string text)
     {

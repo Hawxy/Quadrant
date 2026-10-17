@@ -11,7 +11,7 @@ Phase 3 of the plan. The client shows each streamed host monitor in its own wind
 | `Quadrant.Input` | Host: `InputInjector` (SendInput) and `CursorWatcher`. Client: `KeyboardHook` (low-level keyboard hook). |
 | `Quadrant.Transport` | `InputSender`: the client's input datagrams. |
 | `Quadrant.Protocol` | `InputPacket` and `InputEvent`; the `CursorShape` and `CursorState` control messages. |
-| `Quadrant.Client` | The WinUI 3 shell: hosts on the local network and paired hosts, PIN pairing, the monitor picker, settings, session statistics, and sharing this PC (`LocalAgent`). |
+| `Quadrant.Client` | The WinUI 3 shell: hosts on the local network and paired hosts, PIN pairing, the monitor picker, settings, session statistics, and sharing this PC (`LocalAgent` for its own agent, `ServiceHost` for the Quadrant service). |
 
 ## Decode and present
 
@@ -111,8 +111,14 @@ The Connect page shows a card for each host this client has paired with, most re
   - While it runs, the page shows whether pairing is on ("Allow pairing" turns it on until the next PC pairs), then the host's name, the connected client, its UDP ports, and every address of this PC, local network first, each with a copy button. The port shows only when it is not 47600.
   - While another PC pairs, a banner over every page shows that PC's name and the PIN to enter there, and the taskbar button flashes until the window comes forward. The banner goes once the attempt ends.
   - The shell reads the agent's status file and signals its stop and pair events (see [host.md](host.md#steering-the-agent-from-the-app)). An agent that exits on its own shows its last log line; the log is `%LocalAppData%\Quadrant\Host\agent.log`.
-  - An agent the shell cannot see into (the service's, or one with another data folder) shows as running elsewhere, and the switch is disabled.
+  - An agent the shell cannot see into (one with another data folder) shows as running elsewhere, and the switch is disabled.
   - This PC's own host is left out of the Connect page.
+- **The Quadrant service.** An agent the shell starts runs as the user, so Windows keeps it from UAC prompts, the lock screen, Windows Security dialogs and elevated windows. "Install the Quadrant service" installs the service (see [host.md](host.md#installing-and-steering-the-service)) after a UAC prompt, with an option to allow Ctrl+Alt+Del. From then on the service shares this PC, also while the shell is closed:
+  - The switch turns the service's hosting on and off, starting the service if it was stopped. Allow pairing, the PIN banner and the connection details come from the service's agent. The shell never starts its own agent while the service is installed; installing it stops that agent and carries the switch over.
+  - The service's agent is a new host to other PCs (its key is in the machine's store), so each pairs with it once.
+  - When the app's `Host` folder has another build than the one installed (an app update or a rebuild), "Update the service" installs it again, after a UAC prompt. "Remove" uninstalls it and goes back to the shell's own agent.
+  - An agent failure since the shell opened shows its last line; the logs are in `%ProgramData%\Quadrant\Logs`, which only administrators can read.
+  - The shell asks Windows for the service's state and its pipe for the rest, off the window's thread once a second. Only the user at the console gets answers; in another session (Remote Desktop, a switched-away user) the page says so and the switch is disabled.
 - **Monitors.** The picker lists the host's monitors. Each chosen monitor opens in its own window.
 - **Settings.** The bitrate ceiling, the least FEC and the client's name are saved as they change. They live in `%LocalAppData%\Quadrant\Client\settings.json`, beside `identity.txt` and `hosts.txt`. The client's certificate is in the user's certificate store, its key in the TPM.
 - **Forget** removes a host and its pairing, after asking.
@@ -166,8 +172,7 @@ Loopback on one machine (RTX 5070 Ti), with the host agent and the client tool b
 - Inject input on its own thread if SendInput ever stalls the host's media receive thread.
 - Recovery from a lost D3D11 device has not run: D3D11 has no call that removes a device on purpose, so it needs a real driver reset (`dxcap -forcetdr`, elevated).
 - NativeAOT for the WinUI shell has not been tried.
-- Hosting without the shell open needs the service (or the agent started by hand).
-- Turn the service's agent on and off from the shell; it runs as SYSTEM, so this needs the service to accept commands.
+- Click through installing, updating and removing the service from the shell, with the switch on and off.
 - Click through the overlay with a real mouse and keyboard, including dragging the button in a full-screen window, and the shell's discovery list.
 - Keep showing the last picture while a replaced stream's decoder starts, instead of black, and avoid the frames dropped meanwhile.
 - A submenu that fits on neither side of a narrow window overlaps its parent.

@@ -5,47 +5,100 @@ using Quadrant.Transport.Security;
 
 namespace Quadrant.Client;
 
-internal enum HostingState
-{
-    Off,
-
-    /// <summary>The agent this app started has not reported in yet.</summary>
-    Starting,
-
-    /// <summary>An agent in this user's data directory is running, started here or by hand.</summary>
-    Running,
-
-    /// <summary>An agent this app cannot see into is running: the service's, or one with another data directory.</summary>
-    Elsewhere,
-}
-
 /// <summary>
-/// The host agent on this PC, as the shell sees and steers it. The agent runs in its own process and reports through
-/// its status file; it is stopped or asked to pair through named events. An agent the shell starts lives only as long
-/// as the shell: the shell stops it on closing, and Windows ends it with the shell's process in any other case,
-/// since it is started with <see cref="ProcessStartInfo.KillOnParentExit"/>.
+/// The host agent this app starts, as the shell sees and steers it. The agent runs in its own process and reports
+/// through its status file; it is stopped or asked to pair through named events. It lives only as long as the shell:
+/// the shell stops it on closing, and Windows ends it with the shell's process in any other case, since it is started
+/// with <see cref="ProcessStartInfo.KillOnParentExit"/>. Whether it runs is remembered in the settings.
 /// </summary>
-internal sealed class LocalAgent
+internal sealed class LocalAgent(ClientSettings settings) : IHostControl
 {
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(5);
 
     private SafeProcessHandle? _owned;
     private bool _reported;
+    private HostStatus? _status;
+
+    /// <summary>The Host folder next to the app, which holds the agent and the service.</summary>
+    public static string HostDirectory => Path.Combine(AppContext.BaseDirectory, "Host");
 
     public static string LogFile => Path.Combine(LocalHost.UserDataDirectory, "agent.log");
 
+    public bool IsService => false;
+
+    public void Resume()
+    {
+        if (settings.Hosting && Check().State == HostingState.Off)
+            Start();
+    }
+
+    public Task<HostView> CheckAsync()
+    {
+        string? failure = null;
+        if (TakeFailure() is { } reason)
+        {
+            settings.Hosting = false;
+            settings.Save();
+            failure = $"{reason} The full log is {LogFile}.";
+        }
+
+        var (state, status) = Check();
+        _status = status;
+        return Task.FromResult(new HostView(state, status, failure));
+    }
+
+    public async Task SetHostingAsync(bool hosting)
+    {
+        settings.Hosting = hosting;
+        settings.Save();
+        if (!hosting)
+        {
+            await StopAsync(_status);
+            return;
+        }
+
+        try
+        {
+            Start();
+        }
+        catch
+        {
+            settings.Hosting = false;
+            settings.Save();
+            throw;
+        }
+    }
+
+    public Task AllowPairingAsync()
+    {
+        if (_status is { } status)
+            Signal(LocalHost.PairEventName(status.ProcessId));
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Stops the agent this shell started: asks first so it can clean up, then ends it. An agent started elsewhere goes on.</summary>
+    public void Close()
+    {
+        if (_owned is not { } owned)
+            return;
+
+        Signal(LocalHost.StopEventName(owned.ProcessId));
+        owned.WaitForExitOrKillOnTimeout(StopTimeout);
+        Release();
+    }
+
     /// <summary>Why the agent this app started exited before it was asked to, once; null otherwise.</summary>
-    public string? TakeFailure()
+    private string? TakeFailure()
     {
         if (_owned is null || !_owned.TryWaitForExit(TimeSpan.Zero, out var exit))
             return null;
 
         Release();
-        var last = LastLogLine();
-        return last is null ? $"The host exited with code {exit.ExitCode}." : $"The host exited: {last}";
+        return LocalHost.ExitReason(LogFile, exit.ExitCode);
     }
 
-    public (HostingState State, HostStatus? Status) Check()
+    private (HostingState State, HostStatus? Status) Check()
     {
         if (LocalHost.ReadStatus(LocalHost.UserDataDirectory) is { } status && IsAgent(status.ProcessId))
         {
@@ -63,11 +116,11 @@ internal sealed class LocalAgent
         return (others.Length > 0 ? HostingState.Elsewhere : HostingState.Off, null);
     }
 
-    /// <summary>Starts the agent from <paramref name="path"/>, or from the Host folder next to the app.</summary>
+    /// <summary>Starts the agent from the settings' path, or from the Host folder next to the app.</summary>
     /// <exception cref="FileNotFoundException">No agent there.</exception>
-    public void Start(string? path)
+    private void Start()
     {
-        path ??= DefaultPath();
+        var path = settings.AgentPath ?? DefaultPath();
         if (!File.Exists(path))
             throw new FileNotFoundException($"The host agent was not found at {path}.", path);
 
@@ -87,7 +140,7 @@ internal sealed class LocalAgent
     }
 
     /// <summary>Asks the agent to stop, and ends it if it has not within a few seconds; one still starting is ended at once.</summary>
-    public async Task StopAsync(HostStatus? status)
+    private async Task StopAsync(HostStatus? status)
     {
         if (status is null)
         {
@@ -109,23 +162,6 @@ internal sealed class LocalAgent
             await handle.WaitForExitOrKillOnCancellationAsync(timeout.Token);
         }
     }
-
-    /// <summary>
-    /// Stops the agent this shell started, as the shell closes: asks first so it can clean up, then ends it. An agent
-    /// started elsewhere goes on.
-    /// </summary>
-    public void StopOwned()
-    {
-        if (_owned is not { } owned)
-            return;
-
-        Signal(LocalHost.StopEventName(owned.ProcessId));
-        owned.WaitForExitOrKillOnTimeout(StopTimeout);
-        Release();
-    }
-
-    /// <summary>Opens pairing with a new PIN, which then shows in the status.</summary>
-    public static void AllowPairing(HostStatus status) => Signal(LocalHost.PairEventName(status.ProcessId));
 
     private void Release()
     {
@@ -154,21 +190,7 @@ internal sealed class LocalAgent
 
     private static string DefaultPath()
     {
-        var beside = Path.Combine(AppContext.BaseDirectory, "Host", LocalHost.AgentProcessName + ".exe");
-        return File.Exists(beside) ? beside : Path.Combine(AppContext.BaseDirectory, LocalHost.AgentProcessName + ".exe");
-    }
-
-    private static string? LastLogLine()
-    {
-        try
-        {
-            using var file = new FileStream(LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(file);
-            return reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault(l => !l.StartsWith("at ", StringComparison.Ordinal) && !l.StartsWith("---", StringComparison.Ordinal));
-        }
-        catch (IOException)
-        {
-            return null;
-        }
+        var beside = Path.Combine(HostDirectory, LocalHost.AgentExecutable);
+        return File.Exists(beside) ? beside : Path.Combine(AppContext.BaseDirectory, LocalHost.AgentExecutable);
     }
 }

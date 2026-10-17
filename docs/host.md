@@ -1,6 +1,6 @@
 # Host: stream pipeline, agent and service
 
-Phases 1 and 5 of the plan: the pipeline, and keeping it running through secure desktops, mode changes and GPU resets. Until the virtual display driver phase, the host streams its existing monitors.
+Phases 1 and 5 of the plan: the pipeline, and keeping it running through secure desktops, mode changes and GPU resets. Until the virtual display driver phase, the host streams its existing monitors. A host without monitors of its own, or one on Arm where the driver cannot install, can use dummy plugs; see [dummy-plugs.md](dummy-plugs.md).
 
 ## Components
 
@@ -25,16 +25,14 @@ Quadrant.Host.Agent run --monitors 0:0 --mbps 30 --seconds 10 --out streams
 
 `--monitors` takes `all`, `<adapter>:<output>` pairs from `list`, or device names (`DISPLAY3`), comma separated. Each stream line shows frames per second, bitrate, capture-to-output p50/p99 (present to assembled temporal unit), encode latency, GPU convert time, key frames, presents folded into later images, and bytes allocated by the pipeline's threads in that second.
 
-The service runs from a console for development: `Quadrant.Host.Service --Agent:Path=<agent exe>` starts the agent as a child process in the current session. As a service it starts the agent in the console session with its own SYSTEM token, so the agent can later follow the input desktop onto the secure desktop. To install it (an elevated prompt, with the agent next to the service or `Agent:Path` set in `appsettings.json`):
+The service runs from a console for development: `Quadrant.Host.Service --Agent:Path=<agent exe>` starts the agent as a child process in the current session, and keeps it running. As a service it starts the agent in the console session with its own SYSTEM token, so the agent can later follow the input desktop onto the secure desktop. The shell installs it (see below), or from an elevated prompt in the app's `Host` folder:
 
 ```
-sc.exe create QuadrantHost binPath= "C:\path\to\Quadrant.Host.Service.exe" start= demand
-sc.exe start QuadrantHost
-sc.exe stop QuadrantHost
-sc.exe delete QuadrantHost
+Quadrant.Host.Service install [--allow-ctrl-alt-del]
+Quadrant.Host.Service uninstall
 ```
 
-`appsettings.json` sets the agent's arguments (`Agent:Arguments`, default `serve`), its path (`Agent:Path`, default next to the service) and its log folder (`Agent:LogDirectory`, default `logs` next to the service). Each agent start writes its own log file there.
+`appsettings.json` sets the agent's arguments (`Agent:Arguments`, default `serve`), its path (`Agent:Path`, default next to the service) and its log folder (`Agent:LogDirectory`, default `%ProgramData%\Quadrant\Logs` as a service and `logs` next to it from a console). Each agent start writes its own log file there.
 
 The service's agent runs as SYSTEM and keeps its data in `%ProgramData%\Quadrant\Host` and its certificate in the machine's store. An agent started by hand uses `%LocalAppData%\Quadrant\Host` and the user's store. The two are different hosts to a client, so each needs pairing once; see [transport.md](transport.md#where-identities-and-trust-live). `serve` also advertises the host on the local network unless given `--discovery off`.
 
@@ -48,6 +46,19 @@ The shell turns hosting on and off with the agent started by the user (see [clie
 - **Events.** Every agent opens two named events in its session, `Local\Quadrant.Host.Stop.<pid>` and `Local\Quadrant.Host.Pair.<pid>`. Signalling the first stops the agent as Ctrl+C would; the second opens pairing.
 - **Addresses.** `serve` prints the addresses this PC can be reached at, with their adapter, local network first.
 
+### Installing and steering the service
+
+The service's agent keeps its status file in `%ProgramData%\Quadrant\Host` and its events in a SYSTEM namespace, neither of which the user's shell can open. So the service sits between them.
+
+- **Install.** `install` runs elevated from the app's `Host` folder. It stops a running service, replaces `%ProgramFiles%\Quadrant\Host` with the folder's files, and registers `QuadrantHost`: LocalSystem, automatic start, restart 5 s after a failure (30 s from the third in a day). It allows interactive users to start it, adds an inbound UDP firewall rule for the installed agent on private and domain networks, and starts it. `--allow-ctrl-alt-del` also sets `SoftwareSASGeneration` to allow services. Running it again updates the files and keeps the service's settings and pairings. Each run appends to `install.log` in the log folder.
+- **Where things live.** Everything that runs as SYSTEM comes from Program Files, which only administrators can change. The install leaves out logs and `*.runtimeconfig.dev.json`, which would have the SYSTEM process probe the user's NuGet cache. The service's setting (`%ProgramData%\Quadrant\Service\settings.json`), the agent's identity and pairings, and the logs are in folders only SYSTEM and administrators can read, since the logs carry PINs.
+- **Uninstall.** Stops and deletes the service, its firewall rule and its Program Files folder. The ProgramData folders stay, so installing again keeps the PCs paired with it. The Ctrl+Alt+Del policy also stays, since other software may rely on it.
+- **Hosting.** As a service, the supervisor runs the agent only while hosting is on. The setting starts off and survives restarts and updates.
+- **The pipe.** The service serves `\\.\pipe\Quadrant.Host`: one JSON request and one reply per connection, for the status (hosting, the agent's `HostStatus`, the last unexpected exit and its log line), opening pairing, and turning hosting on or off.
+  - Interactive users may connect, which leaves out network logons, but only a process in the console session gets an answer (`GetNamedPipeClientSessionId`). Only the person at the screen should see the PIN or let other PCs in.
+  - The client checks that the pipe belongs to the service's process (`GetNamedPipeServerProcessId` against the process the service control manager reports), so a program that created the pipe first cannot pose as the service.
+  - The service passes the agent a pair event (`--pair-event`), as it does for Ctrl+Alt+Del, and reads the agent's status file.
+
 ## Robustness
 
 ### Secure desktop and Ctrl+Alt+Del
@@ -59,6 +70,8 @@ UAC prompts and the lock screen show on the secure desktop (Winlogon), not the u
 - **Cursor.** The cursor is polled on a thread of its own rather than the thread pool.
 
 Only SYSTEM can open the secure desktop, which is why the service starts the agent with its own SYSTEM token. An agent started by hand (or by the shell) runs as the user. While the secure desktop has input, it cannot capture or inject: the picture freezes, and the client gets a notice that only the Quadrant service can show that screen. The stream resumes when the prompt closes.
+
+A user's agent also cannot control windows that run at a higher integrity level on the user's own desktop: elevated apps, most Windows Security dialogs, and UAC prompts when the secure desktop is off. Windows (UIPI) drops the input it sends them without an error. The SYSTEM agent is not held back this way.
 
 Ctrl+Alt+Del cannot be injected as keys. A client asks for it with `SecureAttention`, and the agent signals an event that the service created for it (`--sas-event`). The service calls `SendSAS`, which works only from a service, and only when the "Disable or enable software Secure Attention Sequence" policy allows services (`SoftwareSASGeneration` 1 or 3 under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`). The installer is to set it (Phase 7). The agent reads the policy and tells the client when it is off, or when no service started the agent.
 
@@ -109,10 +122,15 @@ RTX 5070 Ti, 3440x1440 at 280 Hz (`DISPLAY3`) plus 1440x2560 at 144 Hz (`DISPLAY
 ## Open items
 
 - Cap each stream at its client's refresh rate and flush the last pending change when updates stop, so slightly changing monitors do not take encoder time at the composition rate.
-- Run the agent as a real service (needs an elevated install) and check the session move and the SYSTEM token path. With it, check by hand:
+- Install the service and check the session move and the SYSTEM token path. With it, check by hand:
   - a UAC prompt and the lock screen, seen and answered from the client;
+  - a Windows Security credential dialog and an elevated window (Task Manager), controlled from the client;
   - Ctrl+Alt+Del from the client, with the policy on and off;
-  - a user switch, where the client should follow the agent into the new session.
+  - a user switch, where the client should follow the agent into the new session;
+  - a restart, then connecting before anyone signs in;
+  - discovery from the SYSTEM agent, and the firewall rule on a private network;
+  - update and uninstall, with pairings kept across them.
+- Phase 7: the host installer calls the same `install` and `uninstall`, and the installed host is NativeAOT. A framework-dependent build, as the app's `Host` folder holds in development, needs the .NET runtime installed for all users.
 - Check by hand on a real display: a resolution change, a refresh rate change, HDR on and off, and unplugging and plugging a monitor during a session.
 - A real driver reset (`dxcap -forcetdr`, elevated) on both sides. On the host, removing the D3D12 device leaves the capture's D3D11 device alone, while a real reset loses both.
 - A rotated monitor: Desktop Duplication hands out the image unrotated, and the stream does not rotate it yet.

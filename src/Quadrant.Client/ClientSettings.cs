@@ -1,5 +1,5 @@
-using System.Text.Json;
 using System.Text.Json.Serialization;
+using Quadrant.Core.IO;
 
 namespace Quadrant.Client;
 
@@ -36,27 +36,12 @@ internal sealed class ClientSettings
 
     private static string FilePath => Path.Combine(RemoteSessionOptions.DefaultDataDirectory, "settings.json");
 
-    public static ClientSettings Load()
-    {
-        try
-        {
-            using var file = File.OpenRead(FilePath);
-            return JsonSerializer.Deserialize(file, SettingsJson.Default.ClientSettings) ?? new ClientSettings();
-        }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
-        {
-            return new ClientSettings();
-        }
-    }
+    public static ClientSettings Load() => JsonFile.Load(FilePath, SettingsJson.Default.ClientSettings) ?? new ClientSettings();
 
     public void Save()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        var temporary = FilePath + ".tmp";
-        using (var file = File.Create(temporary))
-            JsonSerializer.Serialize(file, this, SettingsJson.Default.ClientSettings);
-
-        File.Move(temporary, FilePath, overwrite: true);
+        JsonFile.Save(FilePath, this, SettingsJson.Default.ClientSettings);
     }
 
     /// <summary>Puts a host first in the recent list, replacing an older entry for the same address or certificate.</summary>

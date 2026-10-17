@@ -15,15 +15,18 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" />
     <ProjectReference Include="..\Quadrant.Client.Core\Quadrant.Client.Core.csproj" />
     <ProjectReference Include="..\Quadrant.Host.Agent\Quadrant.Host.Agent.csproj" ReferenceOutputAssembly="false" OutputItemType="HostAgentOutput" />
+    <ProjectReference Include="..\Quadrant.Host.Service\Quadrant.Host.Service.csproj" ReferenceOutputAssembly="false" OutputItemType="HostServiceOutput" />
   </ItemGroup>
 
-  <!-- The shell starts the host agent from a Host folder of its own, so the two apps' files never mix. -->
+  <!-- The shell starts the host agent, and installs the service, from a Host folder of its own, so the apps' files never mix. -->
   <Target Name="CopyHostAgent" AfterTargets="Build">
     <PropertyGroup>
       <_HostAgentDirectory>@(HostAgentOutput->'%(RootDir)%(Directory)')</_HostAgentDirectory>
+      <_HostServiceDirectory>@(HostServiceOutput->'%(RootDir)%(Directory)')</_HostServiceDirectory>
     </PropertyGroup>
     <ItemGroup>
       <_HostAgentFiles Include="$(_HostAgentDirectory)**\*" />
+      <_HostAgentFiles Include="$(_HostServiceDirectory)**\*" Exclude="$(_HostServiceDirectory)logs\**" />
     </ItemGroup>
     <Copy SourceFiles="@(_HostAgentFiles)" DestinationFiles="@(_HostAgentFiles->'$(OutDir)Host\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
