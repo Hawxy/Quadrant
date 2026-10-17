@@ -1,10 +1,11 @@
+using Microsoft.Win32.SafeHandles;
 using Quadrant.Transport.Hosting;
 
 namespace Quadrant.Host.Agent;
 
 /// <summary>
 /// What ends an agent run: Ctrl+C, the service's named stop event, the agent's own stop event (which the app on
-/// this PC signals), or the service process exiting. The agent's own pair event asks it to open pairing. Also sends
+/// this PC signals), or the service process exiting. The app starts the agent so that Windows ends it with the app. The agent's own pair event asks it to open pairing. Also sends
 /// output to a log file when the agent runs without a console.
 /// </summary>
 internal sealed class AgentLifetime : IDisposable
@@ -97,15 +98,22 @@ internal sealed class AgentLifetime : IDisposable
             Stop();
         }) { IsBackground = true, Name = "Control events" }.Start();
 
-        // If the service itself dies, the agent stops too.
-
+        // If the service dies, the agent stops too, including when it is gone before the agent got this far.
         if (Supervisor != 0)
         {
-            var supervisor = System.Diagnostics.Process.GetProcessById(Supervisor);
+            if (!SafeProcessHandle.TryOpen(Supervisor, out var supervisor))
+            {
+                Console.WriteLine("The service that started the agent has exited; stopping.");
+                Stop();
+                return;
+            }
+
             new Thread(() =>
             {
-                supervisor.WaitForExit();
-                Console.WriteLine("The supervising service exited; stopping.");
+                using (supervisor)
+                    supervisor.WaitForExit();
+
+                Console.WriteLine("The service that started the agent exited; stopping.");
                 Stop();
             }) { IsBackground = true, Name = "Supervisor watch" }.Start();
         }

@@ -331,26 +331,30 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
 
     void IStreamViewHost.OnViewClosed(StreamView view)
     {
-        // A window the session closed itself is already gone from the list.
         var id = view.Started.StreamId;
-        int remaining;
+        bool tracked, last;
         lock (_lock)
         {
-            if (!_views.TryGetValue(id, out var current) || current != view)
-                return;
-
-            _views.Remove(id);
-            remaining = _views.Count;
+            tracked = _views.TryGetValue(id, out var current) && current == view;
+            last = tracked && _views.Count == 1;
+            if (tracked && !last)
+                _views.Remove(id);
         }
 
-        if (remaining == 0)
+        // The last window stays in the list, so ending the session closes it with the rest.
+        if (last)
         {
             Disconnect("The last stream window was closed.");
             return;
         }
 
-        _media?.RemoveStream(id);
-        Send(new CloseStream(id));
+        if (tracked)
+        {
+            _media?.RemoveStream(id);
+            Send(new CloseStream(id));
+        }
+
+        // A window the session no longer tracks is closing already, or was left behind; either way it goes.
         CloseView(view);
     }
 

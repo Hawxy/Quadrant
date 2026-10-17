@@ -132,7 +132,7 @@ public sealed partial class MainWindow : Window
             HostingState.Running => Describe(status!),
             HostingState.Starting => "Starting the host...",
             HostingState.Elsewhere => "A Quadrant host started by the Quadrant service, or with another data folder, is running on this PC. Its ports and PIN are in its console or log.",
-            _ => "Not hosting. Turn this on to stream this PC's monitors to another PC.",
+            _ => "Not hosting. Turn this on to stream this PC's monitors to another PC while Quadrant is open.",
         };
         HostAddresses.Text = status is null ? "" : Addresses(status.ControlPort);
         PairButton.Visibility = status is { Pin: null } ? Visibility.Visible : Visibility.Collapsed;
@@ -221,6 +221,7 @@ public sealed partial class MainWindow : Window
     {
         SaveSettings();
         _hostTimer.Stop();
+        _agent.StopOwned();
         _browser.Dispose();
         _session?.Disconnect("The app closed.");
     }

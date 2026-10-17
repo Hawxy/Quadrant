@@ -101,7 +101,7 @@ The shell lists hosts that advertise themselves on the local network (see [trans
 
 - **Connect.** Enter an address, or pick a host on this network or a recent host. A host that has not paired with this client asks for the PIN the host shows under This PC (or in the agent's console or log).
 - **This PC.** "Let other PCs connect to this one" starts or stops the host agent on this PC.
-  - The agent runs in its own process from the `Host` folder next to `Quadrant.exe` (the build copies it there; `AgentPath` in the settings overrides it). Hosting goes on after the shell closes, and the shell starts the agent again when it opens with the switch on.
+  - The agent runs in its own process from the `Host` folder next to `Quadrant.exe` (the build copies it there; `AgentPath` in the settings overrides it). The agent the shell starts lives only as long as the shell. Closing the shell signals the agent's stop event and waits up to 5 s (`SafeProcessHandle.WaitForExitOrKillOnTimeout`). If the shell's process ends any other way, Windows ends the agent too, since it is started with `ProcessStartInfo.KillOnParentExit` (a job object). The switch is remembered, so the shell starts the agent again when it opens. An agent started by hand keeps running when the shell closes.
   - While it runs, the section shows the host's name, its UDP ports, the pairing PIN while pairing is open, the connected client, and every address of this PC with the port, local network first. "Allow a new PC to pair" opens pairing with a new PIN.
   - The shell reads the agent's status file and signals its stop and pair events (see [host.md](host.md#steering-the-agent-from-the-app)). An agent that exits on its own shows its last log line; the log is `%LocalAppData%\Quadrant\Host\agent.log`.
   - An agent the shell cannot see into (the service's, or one with another data folder) shows as running elsewhere, and the switch is disabled.
@@ -156,7 +156,7 @@ Loopback on one machine (RTX 5070 Ti), with the host agent and the client tool b
 - Inject input on its own thread if SendInput ever stalls the host's media receive thread.
 - Input on the secure desktop (UAC, lock screen) waits for Phase 5.
 - NativeAOT for the WinUI shell has not been tried.
-- Start the agent with the user's sign-in, so hosting resumes after a restart without opening the shell.
+- Hosting without the shell open needs the service (or the agent started by hand).
 - Turn the service's agent on and off from the shell; it runs as SYSTEM, so this needs the service to accept commands.
 - Click through the overlay with a real mouse and keyboard, including dragging the button in a full-screen window, and the shell's discovery list.
 - Keep showing the last picture while a replaced stream's decoder starts, instead of black, and avoid the frames dropped meanwhile.

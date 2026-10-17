@@ -93,6 +93,7 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
     private StreamStarted? _pendingAttach;
     private ViewStats _latest;
     private volatile bool _stopping;
+    private int _disposed;
     private int _resizeWidth;
     private int _resizeHeight;
     private int _resizePending;
@@ -450,9 +451,12 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
 
     void IStreamWindowEvents.OnDisconnectRequested() => _host.OnDisconnectRequested();
 
-    /// <summary>Stops the render thread, which releases the swap chain, before the window goes.</summary>
+    /// <summary>Stops the render thread, which releases the swap chain, before the window goes. Only the first call does anything.</summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         _stopping = true;
         _wake.Set();
         _renderThread.Join();
