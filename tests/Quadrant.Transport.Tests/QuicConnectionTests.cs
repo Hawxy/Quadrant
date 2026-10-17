@@ -16,11 +16,21 @@ public class QuicConnectionTests
         await using var host = await HostFixture.StartAsync(openPairing: true);
         using var identity = Identity.CreateEphemeral("client");
         var knownHosts = new TrustStore(null);
-        var pin = int.Parse(host.Pairing.Pin!);
 
-        await using (var first = await HostConnector.ConnectAsync(host.Address, identity, knownHosts, "test client", pin))
+        // The host shows a PIN only while a client is pairing.
+        await Assert.That(host.Pairing.Attempt).IsNull();
+        PairingAttempt? shown = null;
+        var askPin = new PinPrompt(_ =>
+        {
+            shown = host.Pairing.Attempt;
+            return Task.FromResult<int?>(int.Parse(shown!.Pin));
+        });
+
+        await using (var first = await HostConnector.ConnectAsync(host.Address, identity, knownHosts, "test client", askPin))
         {
             await using var accepted = await host.Listener.AcceptAsync();
+            await Assert.That(shown?.ClientName).IsEqualTo("test client");
+            await Assert.That(host.Pairing.Attempt).IsNull();
             await Assert.That(first.Paired).IsTrue();
             await Assert.That(first.HostName).IsEqualTo("test host");
             await Assert.That(first.HostFingerprint).IsEqualTo(host.Identity.Fingerprint);
@@ -30,10 +40,9 @@ public class QuicConnectionTests
             await Assert.That(peer.Name).IsEqualTo("test client");
         }
 
-        // The PIN changes after every attempt, and closing pairing does not lock out paired clients.
-        await Assert.That(host.Pairing.Pin).IsNotEqualTo(PinPairing.Format(pin));
+        // Closing pairing does not lock out paired clients.
         host.Pairing.Close();
-        await using var second = await HostConnector.ConnectAsync(host.Address, identity, knownHosts, "test client", pin: null);
+        await using var second = await HostConnector.ConnectAsync(host.Address, identity, knownHosts, "test client", askPin: null);
         await using var again = await host.Listener.AcceptAsync();
         await Assert.That(second.Paired).IsFalse();
 
@@ -45,17 +54,42 @@ public class QuicConnectionTests
     }
 
     [Test]
-    public async Task A_wrong_pin_is_rejected_and_changes_the_pin()
+    public async Task A_wrong_pin_is_rejected_and_the_next_attempt_gets_a_new_pin()
     {
         Skip.When(!QuicListener.IsSupported, "QUIC is not available.");
         await using var host = await HostFixture.StartAsync(openPairing: true);
         using var identity = Identity.CreateEphemeral("client");
-        var pin = int.Parse(host.Pairing.Pin!);
+        var pins = new List<int>();
+        var askWrongPin = new PinPrompt(_ =>
+        {
+            var pin = int.Parse(host.Pairing.Attempt!.Pin);
+            pins.Add(pin);
+            return Task.FromResult<int?>((pin + 1) % PinPairing.MaxPin);
+        });
 
-        await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", (pin + 1) % PinPairing.MaxPin))
-            .Throws<ControlProtocolException>();
-        await Assert.That(host.Pairing.Pin).IsNotEqualTo(PinPairing.Format(pin));
+        // Two PINs in a row match by chance once in a million runs.
+        for (var i = 0; i < 2; i++)
+        {
+            await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", askWrongPin))
+                .Throws<ControlProtocolException>();
+            await WaitForNoAttemptAsync(host.Pairing);
+        }
+
+        await Assert.That(pins[1]).IsNotEqualTo(pins[0]);
         await Assert.That(host.Clients.Peers.Count).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Canceling_the_pin_prompt_ends_the_attempt_on_the_host()
+    {
+        Skip.When(!QuicListener.IsSupported, "QUIC is not available.");
+        await using var host = await HostFixture.StartAsync(openPairing: true);
+        using var identity = Identity.CreateEphemeral("client");
+
+        await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", _ => Task.FromResult<int?>(null)))
+            .Throws<PairingCanceledException>();
+        await WaitForNoAttemptAsync(host.Pairing);
+        await Assert.That(host.Pairing.IsOpen).IsTrue();
     }
 
     [Test]
@@ -65,9 +99,9 @@ public class QuicConnectionTests
         await using var host = await HostFixture.StartAsync(openPairing: false);
         using var identity = Identity.CreateEphemeral("client");
 
-        var error = await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", 123_456))
+        var error = await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", _ => Task.FromResult<int?>(123_456)))
             .Throws<ControlProtocolException>();
-        await Assert.That(error!.Message).Contains("pairing is not open");
+        await Assert.That(error!.Message).Contains("pairing is turned off");
     }
 
     [Test]
@@ -79,8 +113,18 @@ public class QuicConnectionTests
 
         // The host trusts the client, but the client has no record of this host, so it asks to pair.
         host.Clients.Add(identity.Fingerprint, "c");
-        await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", pin: null))
+        await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", askPin: null))
             .Throws<ControlProtocolException>();
+    }
+
+    /// <summary>The host ends an attempt once it sees the client go, which can be just after the client gives up.</summary>
+    private static async Task WaitForNoAttemptAsync(PairingWindow pairing)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (pairing.Attempt is not null && watch.Elapsed < TimeSpan.FromSeconds(5))
+            await Task.Delay(10);
+
+        await Assert.That(pairing.Attempt).IsNull();
     }
 
     private sealed class HostFixture : IAsyncDisposable

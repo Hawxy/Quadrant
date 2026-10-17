@@ -19,7 +19,7 @@ namespace Quadrant.StreamClient;
 internal static class Program
 {
     private const string Usage =
-        "Usage: Quadrant.StreamClient connect <host[:port]> [--view] [--pin NNNNNN] [--monitors all|ids] [--mbps N (all streams)] [--fec N] [--datagram N] " +
+        "Usage: Quadrant.StreamClient connect <host[:port]> [--view] [--monitors all|ids] [--mbps N (all streams)] [--fec N] [--datagram N] " +
         "[--seconds N] [--out DIR] [--drop FRACTION] [--name NAME] [--data DIR]\n" +
         "       Quadrant.StreamClient hosts [--data DIR]\n" +
         "       Quadrant.StreamClient discover [--seconds N]\n" +
@@ -29,7 +29,6 @@ internal static class Program
     {
         public readonly RemoteSessionOptions Session = new() { ShowWindows = false };
         public string? Host;
-        public int? Pin;
         public string Monitors = "all";
         public double Seconds;
         public string? OutputDirectory;
@@ -84,19 +83,20 @@ internal static class Program
             stop.Cancel();
         };
 
-        if (options.Seconds > 0)
-            stop.CancelAfter(TimeSpan.FromSeconds(options.Seconds));
-
         RemoteSession session;
         try
         {
-            session = await RemoteSession.ConnectAsync(options.Host!, options.Session, options.Pin, stop.Token);
+            session = await RemoteSession.ConnectAsync(options.Host!, options.Session, AskPinAsync, stop.Token);
         }
-        catch (Exception e) when (e is ControlProtocolException or QuicException or System.Net.Sockets.SocketException)
+        catch (Exception e) when (e is ControlProtocolException or QuicException or System.Net.Sockets.SocketException or OperationCanceledException)
         {
             Console.Error.WriteLine($"Cannot connect to {options.Host}: {e.Message}");
             return 1;
         }
+
+        // The time limit counts from the connection, not from typing the PIN.
+        if (options.Seconds > 0)
+            stop.CancelAfter(TimeSpan.FromSeconds(options.Seconds));
 
         await using (session)
         {
@@ -212,6 +212,20 @@ internal static class Program
         }
     }
 
+    /// <summary>Reads the PIN the host shows from the console; null at the end of input.</summary>
+    private static async Task<int?> AskPinAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            Console.Write("The host shows a PIN for this PC. Enter it: ");
+            if (await Console.In.ReadLineAsync(cancellationToken) is not { } line)
+                return null;
+
+            if (PinPairing.TryParse(line, out var pin))
+                return pin;
+        }
+    }
+
     private static bool TryParse(ReadOnlySpan<string> args, out Options options)
     {
         options = new Options();
@@ -237,7 +251,6 @@ internal static class Program
             var value = args[++i];
             switch (name)
             {
-                case "--pin" when PinPairing.TryParse(value, out var pin): options.Pin = pin; break;
                 case "--monitors": options.Monitors = value; break;
                 case "--mbps": options.Session.MaxMbps = double.Parse(value, inv); break;
                 case "--fec": options.Session.FecPercent = byte.Parse(value, inv); break;

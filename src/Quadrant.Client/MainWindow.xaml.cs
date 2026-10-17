@@ -1,36 +1,47 @@
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Text;
+using Microsoft.UI;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Quadrant.Protocol;
 using Quadrant.Transport.Control;
 using Quadrant.Transport.Discovery;
 using Quadrant.Transport.Hosting;
 using Quadrant.Transport.Security;
+using Windows.ApplicationModel.DataTransfer;
 using VirtualKey = Windows.System.VirtualKey;
 
 namespace Quadrant.Client;
 
 /// <summary>
-/// The shell: hosts on the local network, recent hosts, connecting (with PIN pairing for a new host), choosing
-/// monitors, settings, and the running session's statistics. Each stream shows in its own window, which
-/// <see cref="RemoteSession"/> opens. It also turns hosting on this PC on and off, and shows the host's ports,
-/// addresses and pairing PIN.
+/// The shell. Connect lists the hosts this PC paired with and the ones on the local network, connects (asking for the
+/// PIN a new host shows), chooses monitors and shows the running session; each stream shows in its own window, which
+/// <see cref="RemoteSession"/> opens. Share this PC turns hosting on and off and shows how to reach this PC; while
+/// another PC pairs with it, every page shows the PIN to enter there. Settings holds the stream settings.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
+    private static readonly FontFamily Mono = new("Cascadia Mono, Consolas");
+
     private readonly ClientSettings _settings = ClientSettings.Load();
     private readonly DispatcherQueueTimer _statsTimer;
     private readonly HostBrowser _browser = new();
     private readonly LocalAgent _agent = new();
     private readonly DispatcherQueueTimer _hostTimer;
+    private readonly ObservableCollection<HostEntry> _hosts = [];
+    private readonly bool _ready;
     private int _refreshQueued;
     private RemoteSession? _session;
     private HostStatus? _hostStatus;
+    private PairingAttempt? _shownAttempt;
     private bool _updatingSwitch;
     private bool _stoppingHost;
     private string _addresses = "";
@@ -39,10 +50,21 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(1100, 720));
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(AppTitleBar);
+        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+        var scale = Win32.Scale(Win32Interop.GetWindowFromWindowId(AppWindow.Id));
+        AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(1100 * scale), (int)(760 * scale)));
+        if (AppWindow.Presenter is OverlappedPresenter presenter)
+        {
+            presenter.PreferredMinimumWidth = (int)(640 * scale);
+            presenter.PreferredMinimumHeight = (int)(480 * scale);
+        }
+
         MbpsBox.Value = _settings.MaxMbps;
         FecBox.Value = _settings.FecPercent;
         NameBox.Text = _settings.ClientName;
+        HostsRepeater.ItemsSource = _hosts;
         _statsTimer = DispatcherQueue.CreateTimer();
         _statsTimer.Interval = TimeSpan.FromSeconds(1);
         _statsTimer.Tick += (_, _) => UpdateStats();
@@ -59,6 +81,17 @@ public sealed partial class MainWindow : Window
             StartHost();
 
         UpdateHosting();
+        _ready = true;
+    }
+
+    private void OnPaneToggleRequested(TitleBar sender, object args) => Nav.IsPaneOpen = !Nav.IsPaneOpen;
+
+    private void OnNavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    {
+        var page = args.IsSettingsSelected ? "Settings" : (args.SelectedItem as NavigationViewItem)?.Tag as string;
+        ConnectPage.Visibility = page == "Connect" ? Visibility.Visible : Visibility.Collapsed;
+        HostPage.Visibility = page == "Host" ? Visibility.Visible : Visibility.Collapsed;
+        SettingsPage.Visibility = page == "Settings" ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void OnHostingToggled(object sender, RoutedEventArgs e)
@@ -76,7 +109,7 @@ public sealed partial class MainWindow : Window
         {
             _stoppingHost = true;
             HostingSwitch.IsEnabled = false;
-            HostState.Text = "Stopping the host...";
+            HostingCard.Description = "Stopping...";
             await _agent.StopAsync(_hostStatus);
             _stoppingHost = false;
         }
@@ -100,11 +133,11 @@ public sealed partial class MainWindow : Window
         {
             _settings.Hosting = false;
             _settings.Save();
-            Show(InfoBarSeverity.Error, $"Could not start the host: {e.Message}");
+            Show(InfoBarSeverity.Error, $"Could not start sharing this PC: {e.Message}");
         }
     }
 
-    /// <summary>Shows whether this PC hosts, on which ports and addresses, and the pairing PIN; once a second.</summary>
+    /// <summary>Shows whether this PC hosts, how to reach it, and the PIN while another PC pairs; once a second.</summary>
     private void UpdateHosting()
     {
         if (_stoppingHost)
@@ -127,41 +160,98 @@ public sealed partial class MainWindow : Window
         HostingSwitch.IsEnabled = state != HostingState.Elsewhere;
         _updatingSwitch = false;
 
-        HostState.Text = state switch
+        HostBadge.Visibility = state == HostingState.Running ? Visibility.Visible : Visibility.Collapsed;
+        HostingCard.Description = state switch
         {
-            HostingState.Running => Describe(status!),
-            HostingState.Starting => "Starting the host...",
-            HostingState.Elsewhere => "A Quadrant host started by the Quadrant service, or with another data folder, is running on this PC. Its ports and PIN are in its console or log.",
-            _ => "Not hosting. Turn this on to stream this PC's monitors to another PC while Quadrant is open.",
+            HostingState.Running => status!.Client is { } client ? $"On. {client} is streaming this PC." : "On. Other PCs can connect while Quadrant is open here.",
+            HostingState.Starting => "Starting...",
+            HostingState.Elsewhere => "The Quadrant service, or a host with another data folder, is sharing this PC. Its PIN and addresses are in its log.",
+            _ => "Off. Turn this on, and your other PCs can connect while Quadrant is open here.",
         };
-        HostAddresses.Text = status is null ? "" : Addresses(status.ControlPort);
-        PairButton.Visibility = status is { Pin: null } ? Visibility.Visible : Visibility.Collapsed;
+        HostDetails.Visibility = status is null ? Visibility.Collapsed : Visibility.Visible;
+        if (status is not null)
+            ShowHostDetails(status);
+
+        ShowPairingAttempt(status?.Pairing);
     }
 
-    private static string Describe(HostStatus status)
+    private void ShowHostDetails(HostStatus status)
     {
-        var text = new StringBuilder($"Hosting as {status.HostName} on UDP {status.ControlPort} (control) and {status.MediaPort} (media).");
-        if (status.Client is { } client)
-            text.Append($" {client} is connected.");
-
-        text.AppendLine();
-        text.AppendLine(status.Pin is { } pin
-            ? $"Pairing PIN: {pin}. A PC connecting for the first time asks for it."
-            : $"{status.PairedClients} paired PC(s); pairing is closed.");
-        text.Append("Other PCs connect to one of these addresses:");
-        return text.ToString();
+        DetailsExpander.Header = status.HostName;
+        HostClientText.Text = status.Client is { } client ? $"{client} is connected" : "Waiting for a PC to connect";
+        HostPortsText.Text = $"UDP {status.ControlPort} (control) and {status.MediaPort} (media)";
+        PairingCard.Header = status.PairingOpen ? "Pairing is on" : "Pairing is off";
+        PairingCard.Description = status.PairingOpen
+            ? "Connect from the new PC. This PC then shows a PIN to enter there."
+            : $"{PairedCount(status.PairedClients)} paired with this one. Allow pairing to add another; it turns off again once one pairs.";
+        PairButton.Visibility = status.PairingOpen ? Visibility.Collapsed : Visibility.Visible;
+        UpdateAddresses(status.ControlPort);
     }
 
-    /// <summary>This PC's addresses with the host's port, refreshed every few seconds.</summary>
-    private string Addresses(int port)
+    private static string PairedCount(int count) => count switch
     {
-        if (Environment.TickCount64 - _addressesAt > 5000)
+        0 => "No PCs are",
+        1 => "1 PC is",
+        _ => $"{count} PCs are",
+    };
+
+    /// <summary>This PC's addresses, local network first, refreshed every few seconds; the port shows when it is not the default.</summary>
+    private void UpdateAddresses(int port)
+    {
+        if (Environment.TickCount64 - _addressesAt < 5000)
+            return;
+
+        _addressesAt = Environment.TickCount64;
+        var addresses = LocalHost.Addresses()
+            .Select(a => (Text: port == QuicSettings.DefaultPort ? a.Address.ToString() : $"{a.Address}:{port}", a.Adapter))
+            .ToList();
+        var key = string.Join('\n', addresses);
+        if (key == _addresses)
+            return;
+
+        _addresses = key;
+        AddressList.Children.Clear();
+        foreach (var (text, adapter) in addresses)
+            AddressList.Children.Add(AddressRow(text, adapter));
+
+        if (addresses.Count == 0)
+            AddressList.Children.Add(new TextBlock { Text = "This PC has no network connection." });
+    }
+
+    private static StackPanel AddressRow(string address, string adapter)
+    {
+        var copy = new Button { Content = new FontIcon { Glyph = "", FontSize = 12 }, Padding = new Thickness(6), VerticalAlignment = VerticalAlignment.Center };
+        ToolTipService.SetToolTip(copy, "Copy");
+        AutomationProperties.SetName(copy, $"Copy {address}");
+        copy.Click += (_, _) => Copy(address);
+        return new StackPanel
         {
-            _addresses = string.Join(Environment.NewLine, LocalHost.Addresses().Select(a => $"{$"{a.Address}:{port}",-22} {a.Adapter}"));
-            _addressesAt = Environment.TickCount64;
-        }
+            Orientation = Orientation.Horizontal,
+            Spacing = 12,
+            Children =
+            {
+                new TextBlock { Text = address, FontFamily = Mono, IsTextSelectionEnabled = true, VerticalAlignment = VerticalAlignment.Center },
+                copy,
+                new TextBlock { Text = adapter, Style = Resource<Style>("CaptionTextBlockStyle"), Foreground = Resource<Brush>("TextFillColorTertiaryBrush"), VerticalAlignment = VerticalAlignment.Center },
+            },
+        };
+    }
 
-        return _addresses;
+    /// <summary>Shows the PIN over every page while another PC pairs, and flashes the taskbar button when one starts.</summary>
+    private void ShowPairingAttempt(PairingAttempt? attempt)
+    {
+        if (attempt == _shownAttempt)
+            return;
+
+        _shownAttempt = attempt;
+        PairingBanner.Visibility = attempt is null ? Visibility.Collapsed : Visibility.Visible;
+        if (attempt is null)
+            return;
+
+        PairingBannerTitle.Text = $"{attempt.ClientName} wants to connect to this PC";
+        PairingBannerText.Text = $"Enter this PIN on {attempt.ClientName} to pair. If you did not try to connect from there, ignore it.";
+        PairingPin.Text = $"{attempt.Pin[..3]} {attempt.Pin[3..]}";
+        Win32.Flash(Win32Interop.GetWindowFromWindowId(AppWindow.Id));
     }
 
     private void OnConnectClick(object sender, RoutedEventArgs e) => _ = ConnectAsync(AddressBox.Text.Trim());
@@ -172,40 +262,54 @@ public sealed partial class MainWindow : Window
             _ = ConnectAsync(AddressBox.Text.Trim());
     }
 
-    private void OnConnectRecentClick(object sender, RoutedEventArgs e)
+    private void OnCardConnectClick(object sender, RoutedEventArgs e)
     {
-        if (SelectedHost() is { } host)
+        if (Entry(sender) is { } entry)
+            Connect(entry);
+    }
+
+    private void OnCardDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (Entry(sender) is { CanConnect: true } entry)
+            Connect(entry);
+    }
+
+    private void OnCardMoreClick(object sender, RoutedEventArgs e)
+    {
+        if (Entry(sender) is not { } entry)
+            return;
+
+        var menu = new MenuFlyout();
+        var copy = new MenuFlyoutItem { Text = "Copy address", Icon = new FontIcon { Glyph = "" } };
+        copy.Click += (_, _) => Copy(entry.Address);
+        menu.Items.Add(copy);
+        if (entry.Recent is { } recent)
         {
-            // A paired host found on the network is reached at its current address, which may have changed.
-            _ = ConnectAsync(Nearby(host)?.Address ?? host.Address, rememberAs: host.Address);
+            var forget = new MenuFlyoutItem { Text = "Forget", Icon = new FontIcon { Glyph = "" } };
+            forget.Click += (_, _) => _ = ForgetAsync(recent);
+            menu.Items.Add(forget);
         }
-        else if (SelectedNearby() is { } nearby)
+
+        menu.ShowAt((FrameworkElement)sender);
+    }
+
+    private static HostEntry? Entry(object sender) => (sender as FrameworkElement)?.DataContext as HostEntry;
+
+    /// <summary>A paired host found on the network is reached at its current address, which may have changed.</summary>
+    private void Connect(HostEntry entry) => _ = ConnectAsync(entry.Address, entry.Name, rememberAs: entry.Recent?.Address);
+
+    private async Task ForgetAsync(RecentHost host)
+    {
+        var dialog = new ContentDialog
         {
-            _ = ConnectAsync(nearby.Address);
-        }
-    }
-
-    private void OnHostDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => OnConnectRecentClick(sender, e);
-
-    private void OnHostSelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (HostsList.SelectedItem is not null)
-            NearbyList.SelectedItem = null;
-
-        UpdateButtons();
-    }
-
-    private void OnNearbySelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (NearbyList.SelectedItem is not null)
-            HostsList.SelectedItem = null;
-
-        UpdateButtons();
-    }
-
-    private void OnForgetClick(object sender, RoutedEventArgs e)
-    {
-        if (SelectedHost() is not { } host)
+            XamlRoot = Content.XamlRoot,
+            Title = $"Forget {host.Name}?",
+            Content = new TextBlock { Text = "Connecting to it again will need a new PIN from it.", TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = "Forget",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
             return;
 
         // Forgetting also removes the pairing, so the next connection asks for a PIN again.
@@ -217,6 +321,14 @@ public sealed partial class MainWindow : Window
 
     private void OnDisconnectClick(object sender, RoutedEventArgs e) => _session?.Disconnect();
 
+    private void OnSettingChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_ready)
+            SaveSettings();
+    }
+
+    private void OnNameLostFocus(object sender, RoutedEventArgs e) => SaveSettings();
+
     private void OnClosed(object sender, WindowEventArgs args)
     {
         SaveSettings();
@@ -226,34 +338,24 @@ public sealed partial class MainWindow : Window
         _session?.Disconnect("The app closed.");
     }
 
+    /// <param name="name">The host's name, when known.</param>
     /// <param name="rememberAs">The address to keep in the recent list, when it differs from the one used now.</param>
-    private async Task ConnectAsync(string address, string? rememberAs = null)
+    private async Task ConnectAsync(string address, string? name = null, string? rememberAs = null)
     {
         if (address.Length == 0 || _session is not null || Busy.IsActive)
             return;
 
         SaveSettings();
         Message.IsOpen = false;
-        SetBusy(true);
+        var label = name ?? address;
+        SetBusy($"Connecting to {label}...");
         var options = SessionOptions();
+        var askPin = new PinPrompt(_ => AskPinFromAnyThreadAsync(label));
         RemoteSession? session = null;
         try
         {
-            try
-            {
-                session = await Task.Run(() => RemoteSession.ConnectAsync(address, options, pin: null));
-            }
-            catch (PairingRequiredException)
-            {
-                SetBusy(false);
-                if (await AskPinAsync(address) is not { } pin)
-                    return;
-
-                SetBusy(true);
-                session = await Task.Run(() => RemoteSession.ConnectAsync(address, options, pin));
-            }
-
-            SetBusy(false);
+            session = await Task.Run(() => RemoteSession.ConnectAsync(address, options, askPin));
+            SetBusy(null);
             _settings.Remember(rememberAs ?? address, session.HostName, session.HostFingerprint);
             _settings.Save();
             RefreshHosts();
@@ -261,7 +363,8 @@ public sealed partial class MainWindow : Window
                 return;
 
             _session = session;
-            SessionTitle.Text = $"{session.HostName} at {session.RemoteEndPoint}{(session.Paired ? ", paired just now" : "")}";
+            SessionTitle.Text = $"Streaming from {session.HostName}";
+            SessionDetail.Text = $"{session.RemoteEndPoint}{(session.Paired ? " · paired just now" : "")}";
             SessionStats.Text = "Starting...";
             SessionPanel.Visibility = Visibility.Visible;
             UpdateButtons();
@@ -270,35 +373,71 @@ public sealed partial class MainWindow : Window
             var reason = await Task.Run(() => running.RunAsync(monitors));
             Show(InfoBarSeverity.Informational, reason);
         }
+        catch (PairingCanceledException)
+        {
+        }
         catch (Exception e) when (e is ControlProtocolException or QuicException or SocketException or IOException or NotSupportedException or PlatformNotSupportedException)
         {
-            Show(InfoBarSeverity.Error, $"Could not connect to {address}: {e.Message}");
+            Show(InfoBarSeverity.Error, $"Could not connect to {label}: {e.Message}");
         }
         finally
         {
             _statsTimer.Stop();
             _session = null;
             SessionPanel.Visibility = Visibility.Collapsed;
-            SetBusy(false);
+            SetBusy(null);
             if (session is not null)
                 await Task.Run(async () => await session.DisposeAsync());
         }
     }
 
-    private async Task<int?> AskPinAsync(string address)
+    /// <summary>Asks for the PIN on the window's thread while the connection waits on another.</summary>
+    private Task<int?> AskPinFromAnyThreadAsync(string label)
     {
-        var pinBox = new TextBox { PlaceholderText = "123456", MaxLength = 7 };
+        var result = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = DispatcherQueue.TryEnqueue(async () =>
+        {
+            try
+            {
+                ConnectingText.Text = $"Pairing with {label}...";
+                result.SetResult(await AskPinAsync(label));
+            }
+            catch (Exception e)
+            {
+                result.SetException(e);
+            }
+        });
+        if (!queued)
+            result.SetResult(null);
+
+        return result.Task;
+    }
+
+    private async Task<int?> AskPinAsync(string label)
+    {
+        var pinBox = new TextBox
+        {
+            PlaceholderText = "000 000",
+            MaxLength = 7,
+            FontFamily = Mono,
+            FontSize = 28,
+            TextAlignment = TextAlignment.Center,
+            InputScope = new InputScope { Names = { new InputScopeName(InputScopeNameValue.Number) } },
+        };
+        AutomationProperties.SetName(pinBox, "PIN");
+        var error = new TextBlock { Text = "The PIN is six digits.", Foreground = Resource<Brush>("SystemFillColorCriticalBrush"), Visibility = Visibility.Collapsed };
         var dialog = new ContentDialog
         {
             XamlRoot = Content.XamlRoot,
-            Title = "Pair with this host",
+            Title = $"Pair with {label}",
             Content = new StackPanel
             {
                 Spacing = 12,
                 Children =
                 {
-                    new TextBlock { Text = $"{address} has not paired with this computer. Enter the PIN the host shows, under This PC in Quadrant on the host (or in the agent's console or log).", TextWrapping = TextWrapping.Wrap },
+                    new TextBlock { Text = $"{label} now shows a PIN. Enter it here to pair this PC with it; you only do this once.", TextWrapping = TextWrapping.Wrap },
                     pinBox,
+                    error,
                 },
             },
             PrimaryButtonText = "Pair",
@@ -311,7 +450,7 @@ public sealed partial class MainWindow : Window
             if (PinPairing.TryParse(pinBox.Text, out var pin))
                 return pin;
 
-            pinBox.Header = "The PIN is six digits.";
+            error.Visibility = Visibility.Visible;
         }
 
         return null;
@@ -325,7 +464,14 @@ public sealed partial class MainWindow : Window
         {
             var box = new CheckBox
             {
-                Content = $"{monitor.DisplayName}: {monitor.Mode}{(monitor.IsPrimary ? ", primary" : "")}",
+                Content = new StackPanel
+                {
+                    Children =
+                    {
+                        new TextBlock { Text = monitor.DisplayName + (monitor.IsPrimary ? " (primary)" : "") },
+                        new TextBlock { Text = monitor.Mode, Style = Resource<Style>("CaptionTextBlockStyle"), Foreground = Resource<Brush>("TextFillColorSecondaryBrush") },
+                    },
+                },
                 IsChecked = true,
             };
             boxes.Add((box, monitor));
@@ -407,74 +553,40 @@ public sealed partial class MainWindow : Window
         });
     }
 
+    /// <summary>Paired hosts first, in the order last connected, then the others on this network; this PC's own host is left out.</summary>
     private void RefreshHosts()
     {
-        var selectedHost = SelectedHost()?.Fingerprint;
-        var selectedNearby = SelectedNearby()?.Instance;
         var nearby = _browser.Hosts;
-        HostsList.Items.Clear();
-        foreach (var host in _settings.Hosts)
+        var entries = _settings.Hosts.Select(h => HostEntry.Paired(h, nearby.FirstOrDefault(n => n.Fingerprint == h.Fingerprint))).ToList();
+        entries.AddRange(nearby
+            .Where(n => n.Fingerprint != _hostStatus?.Fingerprint && !_settings.Hosts.Any(h => h.Fingerprint == n.Fingerprint))
+            .OrderBy(n => n.Name, StringComparer.CurrentCultureIgnoreCase)
+            .Select(HostEntry.Found));
+
+        // Rebuilding the cards would move keyboard focus, so only a change rebuilds them.
+        if (!entries.Select(e => e.Key).SequenceEqual(_hosts.Select(e => e.Key)))
         {
-            var online = nearby.FirstOrDefault(h => h.Fingerprint == host.Fingerprint);
-            var detail = online is null
-                ? $"{host.Address}, last connected {host.LastConnected.LocalDateTime:g}"
-                : $"On this network at {online.Address}";
-            HostsList.Items.Add(Item(host, host.Name, detail));
-            if (host.Fingerprint == selectedHost)
-                HostsList.SelectedIndex = HostsList.Items.Count - 1;
+            _hosts.Clear();
+            foreach (var entry in entries)
+                _hosts.Add(entry);
         }
 
-        NearbyList.Items.Clear();
-        foreach (var host in nearby.OrderBy(h => h.Name, StringComparer.CurrentCultureIgnoreCase))
-        {
-            // Paired hosts show under Recent hosts, and this PC's own host is not one to connect to.
-            if (_settings.Hosts.Any(h => h.Fingerprint == host.Fingerprint) || host.Fingerprint == _hostStatus?.Fingerprint)
-                continue;
-
-            var detail = host.Version != ControlMessage.ProtocolVersion
-                ? $"{host.Address}, runs a different version of Quadrant"
-                : $"{host.Address}, {(host.PairingOpen ? "ready to pair" : "pairing is closed on the host")}";
-            NearbyList.Items.Add(Item(host, host.Name, detail));
-            if (host.Instance == selectedNearby)
-                NearbyList.SelectedIndex = NearbyList.Items.Count - 1;
-        }
-
-        NoHosts.Visibility = _settings.Hosts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        NoNearby.Visibility = NearbyList.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        UpdateButtons();
+        NoHosts.Visibility = _hosts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
-
-    private static ListViewItem Item(object tag, string title, string detail) => new()
-    {
-        Tag = tag,
-        Content = new StackPanel
-        {
-            Padding = new Thickness(0, 6, 0, 6),
-            Children =
-            {
-                new TextBlock { Text = title, Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"] },
-                new TextBlock { Text = detail, Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"] },
-            },
-        },
-    };
-
-    private DiscoveredHost? Nearby(RecentHost host) => _browser.Hosts.FirstOrDefault(h => h.Fingerprint == host.Fingerprint);
-
-    private RecentHost? SelectedHost() => (HostsList.SelectedItem as ListViewItem)?.Tag as RecentHost;
-
-    private DiscoveredHost? SelectedNearby() => (NearbyList.SelectedItem as ListViewItem)?.Tag as DiscoveredHost;
 
     private void UpdateButtons()
     {
         var idle = _session is null && !Busy.IsActive;
         ConnectButton.IsEnabled = idle;
-        ConnectRecentButton.IsEnabled = idle && (SelectedHost() is not null || SelectedNearby() is not null);
-        ForgetButton.IsEnabled = idle && SelectedHost() is not null;
+        HostsArea.IsEnabled = idle;
     }
 
-    private void SetBusy(bool busy)
+    /// <summary>Shows what the app is waiting for, or nothing.</summary>
+    private void SetBusy(string? waitingFor)
     {
-        Busy.IsActive = busy;
+        Busy.IsActive = waitingFor is not null;
+        ConnectingPanel.Visibility = waitingFor is null ? Visibility.Collapsed : Visibility.Visible;
+        ConnectingText.Text = waitingFor ?? "";
         UpdateButtons();
     }
 
@@ -483,5 +595,14 @@ public sealed partial class MainWindow : Window
         Message.Severity = severity;
         Message.Message = text;
         Message.IsOpen = true;
+    }
+
+    private static T Resource<T>(string key) => (T)Application.Current.Resources[key];
+
+    private static void Copy(string text)
+    {
+        var data = new DataPackage();
+        data.SetText(text);
+        Clipboard.SetContent(data);
     }
 }

@@ -102,16 +102,16 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     public static TrustStore PairedHosts(RemoteSessionOptions options) => new(Path.Combine(options.DataDirectory, "hosts.txt"));
 
     /// <summary>
-    /// Connects and authenticates. A host this client has not paired with needs <paramref name="pin"/>; without it
-    /// this throws <see cref="PairingRequiredException"/>, and the caller asks the user and tries again.
+    /// Connects and authenticates. A host this client has not paired with shows a PIN, and <paramref name="askPin"/>
+    /// asks the user for it; without it, such a host throws <see cref="PairingRequiredException"/>.
     /// </summary>
-    public static async Task<RemoteSession> ConnectAsync(string host, RemoteSessionOptions options, int? pin, CancellationToken cancellationToken = default)
+    public static async Task<RemoteSession> ConnectAsync(string host, RemoteSessionOptions options, PinPrompt? askPin, CancellationToken cancellationToken = default)
     {
         var identity = Identity.LoadOrCreate(
             Path.Combine(SecureDirectory.Prepare(options.DataDirectory), "identity.txt"), options.ClientName, StoreLocation.CurrentUser, IdentityRole.Client);
         try
         {
-            var connection = await HostConnector.ConnectAsync(host, identity, PairedHosts(options), options.ClientName, pin, cancellationToken).ConfigureAwait(false);
+            var connection = await HostConnector.ConnectAsync(host, identity, PairedHosts(options), options.ClientName, askPin, cancellationToken).ConfigureAwait(false);
             try
             {
                 var list = await connection.Control.ReceiveAsync<MonitorList>(cancellationToken).ConfigureAwait(false);

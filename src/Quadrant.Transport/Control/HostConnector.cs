@@ -25,15 +25,19 @@ public sealed class ClientConnection(QuicConnection connection, ControlChannel c
     public ValueTask DisposeAsync() => QuicSettings.CloseAsync(connection, Control);
 }
 
+/// <summary>Asks the user for the PIN the host shows; null when they cancel.</summary>
+public delegate Task<int?> PinPrompt(CancellationToken cancellationToken);
+
 /// <summary>
 /// Connects the client to a host. A host whose certificate is in the client's trust store is accepted as is; an
-/// unknown host is only accepted after PIN pairing, which then adds it to the store.
+/// unknown host is only accepted after PIN pairing, which then adds it to the store. The host shows a PIN only once
+/// the client asks to pair, so the connection waits while the user reads it and types it in.
 /// </summary>
 public static class HostConnector
 {
     /// <param name="host">A host name or IP address, optionally with ":port".</param>
-    /// <param name="pin">The PIN the host shows, for pairing; null connects only to an already paired host.</param>
-    public static async Task<ClientConnection> ConnectAsync(string host, Identity identity, TrustStore hosts, string clientName, int? pin, CancellationToken cancellationToken = default)
+    /// <param name="askPin">Asked for the PIN when the host requires pairing; null connects only to an already paired host.</param>
+    public static async Task<ClientConnection> ConnectAsync(string host, Identity identity, TrustStore hosts, string clientName, PinPrompt? askPin, CancellationToken cancellationToken = default)
     {
         QuicSettings.EnsureSupported();
         var endPoint = await ResolveAsync(host, cancellationToken).ConfigureAwait(false);
@@ -70,10 +74,13 @@ public static class HostConnector
                 case Welcome welcome when known:
                     return new ClientConnection(connection, control, welcome.HostName, hostFingerprint, paired: false);
                 case PairingRequired:
-                    if (pin is not { } value)
+                    if (askPin is null)
                         throw new PairingRequiredException();
 
-                    if (!await PinPairing.RunClientAsync(control, value, hostFingerprint, identity.Fingerprint, cancellationToken).ConfigureAwait(false))
+                    if (await askPin(cancellationToken).ConfigureAwait(false) is not { } pin)
+                        throw new PairingCanceledException();
+
+                    if (!await PinPairing.RunClientAsync(control, pin, hostFingerprint, identity.Fingerprint, cancellationToken).ConfigureAwait(false))
                         throw new ControlProtocolException("Pairing failed: the PIN did not match, or another machine is intercepting the connection.");
 
                     var result = await control.ReceiveAsync<PairResult>(cancellationToken).ConfigureAwait(false);

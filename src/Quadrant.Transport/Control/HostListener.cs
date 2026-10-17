@@ -7,56 +7,79 @@ using Quadrant.Transport.Security;
 
 namespace Quadrant.Transport.Control;
 
+/// <summary>A client pairing with the host now, and the PIN the host shows for it, as people read it.</summary>
+public sealed record PairingAttempt(string ClientName, string Pin);
+
 /// <summary>
-/// Whether the host accepts new clients, and the PIN it shows for them. A PIN is good for one attempt: it changes
-/// after every pairing, successful or not.
+/// Whether the host accepts new clients, and the client pairing now. Each attempt gets a PIN of its own, which the
+/// host shows only while that attempt runs.
 /// </summary>
 public sealed class PairingWindow
 {
     private readonly Lock _lock = new();
-    private int? _pin;
+    private bool _open;
+    private PairingAttempt? _attempt;
 
-    /// <summary>Raised with the new PIN, or null when pairing closes.</summary>
-    public event Action<string?>? PinChanged;
+    /// <summary>Raised when pairing opens or closes, and when an attempt starts or ends.</summary>
+    public event Action? Changed;
 
-    public string? Pin
+    public bool IsOpen
     {
         get
         {
             lock (_lock)
-                return _pin is { } pin ? PinPairing.Format(pin) : null;
+                return _open;
         }
     }
 
-    public void Open() => Set(PinPairing.NewPin());
-
-    public void Close() => Set(null);
-
-    /// <summary>Takes the current PIN for one attempt and shows the next one; null when pairing is closed.</summary>
-    internal int? Take()
+    public PairingAttempt? Attempt
     {
-        int pin;
-        int next;
+        get
+        {
+            lock (_lock)
+                return _attempt;
+        }
+    }
+
+    public void Open() => SetOpen(true);
+
+    public void Close() => SetOpen(false);
+
+    /// <summary>Starts an attempt with a new PIN; null when pairing is closed.</summary>
+    internal int? Begin(string clientName)
+    {
+        var pin = PinPairing.NewPin();
         lock (_lock)
         {
-            if (_pin is not { } current)
+            if (!_open)
                 return null;
 
-            pin = current;
-            next = PinPairing.NewPin();
-            _pin = next;
+            _attempt = new PairingAttempt(clientName, PinPairing.Format(pin));
         }
 
-        PinChanged?.Invoke(PinPairing.Format(next));
+        Changed?.Invoke();
         return pin;
     }
 
-    private void Set(int? pin)
+    internal void End()
     {
         lock (_lock)
-            _pin = pin;
+            _attempt = null;
 
-        PinChanged?.Invoke(pin is { } value ? PinPairing.Format(value) : null);
+        Changed?.Invoke();
+    }
+
+    private void SetOpen(bool open)
+    {
+        lock (_lock)
+        {
+            if (_open == open)
+                return;
+
+            _open = open;
+        }
+
+        Changed?.Invoke();
     }
 }
 
@@ -185,7 +208,7 @@ public sealed class HostListener : IAsyncDisposable
             var paired = false;
             if (hello.RequestPairing || !_options.Clients.TryGet(clientFingerprint, out _))
             {
-                await PairAsync(control, hello.ClientName, clientFingerprint, timeout.Token).ConfigureAwait(false);
+                await PairAsync(control, hello.ClientName, clientFingerprint, timeout).ConfigureAwait(false);
                 paired = true;
             }
             else
@@ -206,24 +229,33 @@ public sealed class HostListener : IAsyncDisposable
         }
     }
 
-    private async Task PairAsync(ControlChannel control, string clientName, string clientFingerprint, CancellationToken cancellationToken)
+    /// <param name="timeout">Extended to <see cref="QuicSettings.PairingTimeout"/>, since a person reads the PIN off the host and types it into the client.</param>
+    private async Task PairAsync(ControlChannel control, string clientName, string clientFingerprint, CancellationTokenSource timeout)
     {
-        // One pairing at a time, so each attempt uses up its own PIN.
-        if (!await _pairing.WaitAsync(0, cancellationToken).ConfigureAwait(false))
-            throw new ControlProtocolException("Another client is pairing with this host; try again.");
+        // One pairing at a time, so the host shows one PIN.
+        if (!await _pairing.WaitAsync(0, timeout.Token).ConfigureAwait(false))
+            throw new ControlProtocolException("Another PC is pairing with this host; try again.");
 
         try
         {
-            if (_options.Pairing.Take() is not { } pin)
-                throw new ControlProtocolException("This client is not paired with the host, and pairing is not open on the host.");
+            if (_options.Pairing.Begin(clientName) is not { } pin)
+                throw new ControlProtocolException("This PC is not paired with the host, and pairing is turned off on the host.");
 
-            await control.SendAsync(new PairingRequired(), cancellationToken).ConfigureAwait(false);
-            var ok = await PinPairing.RunHostAsync(control, pin, _options.Identity.Fingerprint, clientFingerprint, cancellationToken).ConfigureAwait(false);
-            await control.SendAsync(new PairResult(ok, _options.HostName), cancellationToken).ConfigureAwait(false);
-            if (!ok)
-                throw new ControlProtocolException("Pairing failed: the PIN did not match.");
+            try
+            {
+                timeout.CancelAfter(QuicSettings.PairingTimeout);
+                await control.SendAsync(new PairingRequired(), timeout.Token).ConfigureAwait(false);
+                var ok = await PinPairing.RunHostAsync(control, pin, _options.Identity.Fingerprint, clientFingerprint, timeout.Token).ConfigureAwait(false);
+                await control.SendAsync(new PairResult(ok, _options.HostName), timeout.Token).ConfigureAwait(false);
+                if (!ok)
+                    throw new ControlProtocolException("Pairing failed: the PIN did not match.");
 
-            _options.Clients.Add(clientFingerprint, clientName);
+                _options.Clients.Add(clientFingerprint, clientName);
+            }
+            finally
+            {
+                _options.Pairing.End();
+            }
         }
         finally
         {

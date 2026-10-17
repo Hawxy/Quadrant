@@ -3,13 +3,16 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Quadrant.Transport.Control;
 
 namespace Quadrant.Transport.Hosting;
 
 /// <summary>What a running host agent tells apps on the same PC; the agent rewrites it whenever something changes.</summary>
-/// <param name="Pin">The pairing PIN while pairing is open, as people read it.</param>
+/// <param name="PairingOpen">New clients can pair.</param>
+/// <param name="Pairing">The client pairing now and its PIN, which the app shows.</param>
 /// <param name="Client">The client streaming now.</param>
-public sealed record HostStatus(int ProcessId, string HostName, string Fingerprint, int ControlPort, int MediaPort, string? Pin, int PairedClients, string? Client);
+public sealed record HostStatus(
+    int ProcessId, string HostName, string Fingerprint, int ControlPort, int MediaPort, bool PairingOpen, PairingAttempt? Pairing, int PairedClients, string? Client);
 
 /// <summary>
 /// How an app on this PC finds and steers the host agent: the agent's data directory, the status file it keeps
@@ -30,7 +33,7 @@ public static class LocalHost
     /// <summary>Signalled to stop the agent.</summary>
     public static string StopEventName(int processId) => $@"Local\Quadrant.Host.Stop.{processId}";
 
-    /// <summary>Signalled to open pairing, with a new PIN.</summary>
+    /// <summary>Signalled to open pairing.</summary>
     public static string PairEventName(int processId) => $@"Local\Quadrant.Host.Pair.{processId}";
 
     public static void WriteStatus(string dataDirectory, HostStatus status)

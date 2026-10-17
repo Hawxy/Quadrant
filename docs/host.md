@@ -44,8 +44,8 @@ The agent stops when the service signals its stop event, and stops itself if the
 
 The shell turns hosting on and off with the agent started by the user (see [client.md](client.md#shell)). `LocalHost` in the transport holds what both sides share:
 
-- **Status file.** `serve` writes `status.json` to its data folder at start and whenever something changes: its process id, name, fingerprint, control and media ports, the pairing PIN while pairing is open, the number of paired clients and the connected client. It deletes the file when it stops.
-- **Events.** Every agent opens two named events in its session, `Local\Quadrant.Host.Stop.<pid>` and `Local\Quadrant.Host.Pair.<pid>`. Signalling the first stops the agent as Ctrl+C would; the second opens pairing with a new PIN.
+- **Status file.** `serve` writes `status.json` to its data folder at start and whenever something changes: its process id, name, fingerprint, control and media ports, whether pairing is open, the client pairing now with its PIN, the number of paired clients and the connected client. It deletes the file when it stops.
+- **Events.** Every agent opens two named events in its session, `Local\Quadrant.Host.Stop.<pid>` and `Local\Quadrant.Host.Pair.<pid>`. Signalling the first stops the agent as Ctrl+C would; the second opens pairing.
 - **Addresses.** `serve` prints the addresses this PC can be reached at, with their adapter, local network first.
 
 ## Measurements

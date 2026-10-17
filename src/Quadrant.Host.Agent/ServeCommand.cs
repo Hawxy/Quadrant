@@ -53,8 +53,8 @@ internal sealed class ServeOptions
 
 /// <summary>
 /// Waits for clients on QUIC and streams to one at a time. The host's identity and its paired clients live in the
-/// data directory, with a status file for the app on this PC (see <see cref="LocalHost"/>). Pairing is open (with a
-/// PIN printed here) when asked for, until the first client pairs, or after the app asks.
+/// data directory, with a status file for the app on this PC (see <see cref="LocalHost"/>). Pairing is open when
+/// asked for, until the first client pairs, or after the app asks; a client pairing gets a PIN, printed here.
 /// </summary>
 internal static class ServeCommand
 {
@@ -80,7 +80,7 @@ internal static class ServeCommand
             Path.Combine(options.DataDirectory, "identity.txt"), options.HostName, ServeOptions.IsSystem ? StoreLocation.LocalMachine : StoreLocation.CurrentUser, IdentityRole.Server);
         var clients = new TrustStore(Path.Combine(options.DataDirectory, "clients.txt"));
         var pairing = new PairingWindow();
-        pairing.PinChanged += pin => Console.WriteLine(pin is null ? "Pairing is closed." : $"Pairing PIN: {pin}");
+        pairing.Changed += PrintPairing(pairing);
         if (options.Pairing == PairingMode.On || (options.Pairing == PairingMode.Auto && clients.Peers.Count == 0))
             pairing.Open();
 
@@ -104,7 +104,7 @@ internal static class ServeCommand
                 try
                 {
                     LocalHost.WriteStatus(options.DataDirectory, new HostStatus(
-                        Environment.ProcessId, options.HostName, identity.Fingerprint, port, media.Port, pairing.Pin, clients.Peers.Count, client));
+                        Environment.ProcessId, options.HostName, identity.Fingerprint, port, media.Port, pairing.IsOpen, pairing.Attempt, clients.Peers.Count, client));
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
@@ -113,7 +113,7 @@ internal static class ServeCommand
             }
         }
 
-        pairing.PinChanged += _ => Publish();
+        pairing.Changed += Publish;
         lifetime.PairRequested += () =>
         {
             Console.WriteLine("The app asked to open pairing.");
@@ -169,12 +169,38 @@ internal static class ServeCommand
         }
     }
 
+    /// <summary>Prints when pairing opens or closes, and each attempt's PIN.</summary>
+    private static Action PrintPairing(PairingWindow pairing)
+    {
+        var printLock = new Lock();
+        var open = false;
+        PairingAttempt? attempt = null;
+        return () =>
+        {
+            lock (printLock)
+            {
+                var now = pairing.IsOpen;
+                if (now != open)
+                {
+                    open = now;
+                    Console.WriteLine(open ? "Pairing is open: a new PC can connect, and gets a PIN to enter." : "Pairing is closed.");
+                }
+
+                var current = pairing.Attempt;
+                if (current is not null && current != attempt)
+                    Console.WriteLine($"{current.ClientName} wants to pair. PIN: {current.Pin}");
+
+                attempt = current;
+            }
+        };
+    }
+
     /// <summary>Advertises the host on the local network, again whenever pairing opens or closes.</summary>
     private static HostAdvertiser? Advertise(string hostName, string fingerprint, ushort port, PairingWindow pairing)
     {
         var advertiser = new HostAdvertiser();
         advertiser.Failed += error => Console.WriteLine($"Local network discovery failed (error {error}); clients can still connect by address.");
-        var open = pairing.Pin is not null;
+        var open = pairing.IsOpen;
         try
         {
             advertiser.Advertise(hostName, fingerprint, port, open);
@@ -186,12 +212,13 @@ internal static class ServeCommand
             return null;
         }
 
-        pairing.PinChanged += pin =>
+        pairing.Changed += () =>
         {
-            if ((pin is not null) == open)
+            var now = pairing.IsOpen;
+            if (now == open)
                 return;
 
-            open = pin is not null;
+            open = now;
             try
             {
                 advertiser.Advertise(hostName, fingerprint, port, open);

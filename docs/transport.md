@@ -19,13 +19,14 @@ QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control
 
 - The host keeps `clients.txt`. A client whose certificate is listed gets `Welcome`.
 - The client keeps `hosts.txt`. It refuses a host it does not know, and then asks to pair (`Hello.RequestPairing`) even if the host already trusts it, because any host can say `Welcome`.
-- An unknown client is paired only while the host's pairing window is open. `serve --pairing auto` (the default) opens it until the first client pairs; `on` keeps it open; `off` never opens it. The PIN appears in the agent's console or log.
+- An unknown client is paired only while the host's pairing window is open. `serve --pairing auto` (the default) opens it until the first client pairs; `on` keeps it open; `off` never opens it.
+- The host makes up a PIN for each attempt and shows it only while that attempt runs: in the shell on the host, and in the agent's console or log. After `PairingRequired` the client keeps the connection open while the user reads the PIN and types it in (`HostConnector`'s `PinPrompt`); the host waits up to 2 minutes for it. Canceling the prompt closes the connection, which ends the attempt on the host.
 
 `PinPairing` proves the six-digit PIN (20 bits) one bit per round, binding both certificate fingerprints as each side saw them. This is the passkey-entry scheme from Bluetooth Secure Simple Pairing, with HMAC-SHA256 commitments. Each round goes host commit, client commit, host opens, client opens. A side that sees a commitment fail stops before opening its own.
 
 - **Wrong PIN or interception:** a client with the wrong PIN, or a machine in the middle (whose certificates differ on the two legs), fails at the first differing bit.
 - **Guessing:** an attacker must commit to each bit before it can learn it, so it passes all 20 rounds with probability 2^-20.
-- **Leaks:** a failed attempt reveals at most the bits before the failure. The host takes a new PIN after every attempt, whatever the outcome, and pairs one client at a time.
+- **Leaks:** a failed attempt reveals at most the bits before the failure. Every attempt has its own PIN, whatever the outcome of the last, and the host pairs one client at a time.
 
 ### Where identities and trust live
 
@@ -108,7 +109,7 @@ A frame's payload is a 24-byte `FrameInfo` (reference frame, or -1 for a key fra
 
 ```
 Quadrant.Host.Agent serve [--port 47600] [--pairing auto|on|off] [--discovery on|off] [--max-mbps 100] [--data DIR]
-Quadrant.StreamClient connect <host[:port]> --pin <PIN> [--monitors all|0:0,...] [--mbps 100] [--fec 10] [--seconds N] [--out DIR] [--drop 0.03]
+Quadrant.StreamClient connect <host[:port]> [--monitors all|0:0,...] [--mbps 100] [--fec 10] [--seconds N] [--out DIR] [--drop 0.03]
 Quadrant.StreamClient discover [--seconds N]
 Quadrant.StreamClient hosts
 ```
@@ -151,7 +152,7 @@ Loopback on one machine (RTX 5070 Ti; `DISPLAY3` 3440x1440 at 280 Hz, `DISPLAY2`
 - Run between two machines on a wired LAN and on Wi-Fi, with real congestion, to tune the queue threshold and the recovery timers.
 - Pace large frames: a key frame leaves at line rate as one burst, which a switch or Wi-Fi link may drop.
 - Send tiles as they complete once a driver exposes subregion notifications (Phase 0 finding 7); frames go out whole until then.
-- Move the control listener and pairing into the service (Phase 5), and show the PIN in a host UI instead of the agent log.
+- Move the control listener and pairing into the service (Phase 5), so the shell can show the PIN for the service's host too.
 - Check which address discovery resolves to between two machines, and on hosts with VPN adapters.
 - Try a TPM key for the host once Schannel can use one for the server side, or when the service runs on a machine-key path that might behave differently.
 - Audio datagrams (Phase 4) reuse the header and key scheme with their own type.

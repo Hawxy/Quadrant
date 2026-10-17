@@ -16,6 +16,9 @@ public static class QuicSettings
 
     public static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
 
+    /// <summary>How long the host waits for the PIN once it shows it.</summary>
+    public static readonly TimeSpan PairingTimeout = TimeSpan.FromMinutes(2);
+
     public static void Apply(QuicConnectionOptions options)
     {
         options.DefaultStreamErrorCode = 1;

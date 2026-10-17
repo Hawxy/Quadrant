@@ -53,14 +53,14 @@ public class IdentityTests
             var address = $"127.0.0.1:{listener.LocalEndPoint.Port}";
             var hosts = new TrustStore(null);
 
-            await using (var first = await HostConnector.ConnectAsync(address, clientIdentity, hosts, "c", int.Parse(pairing.Pin!)))
+            await using (var first = await HostConnector.ConnectAsync(address, clientIdentity, hosts, "c", _ => Task.FromResult<int?>(int.Parse(pairing.Attempt!.Pin))))
             {
                 await using var accepted = await listener.AcceptAsync();
                 await Assert.That(accepted.ClientFingerprint).IsEqualTo(clientIdentity.Fingerprint);
             }
 
             var watch = Stopwatch.StartNew();
-            await using var second = await HostConnector.ConnectAsync(address, clientIdentity, hosts, "c", pin: null);
+            await using var second = await HostConnector.ConnectAsync(address, clientIdentity, hosts, "c", askPin: null);
             await using var again = await listener.AcceptAsync();
             Console.WriteLine($"Reconnect with {clientIdentity.KeyProvider} keys: {watch.Elapsed.TotalMilliseconds:F0} ms");
             await Assert.That(second.HostFingerprint).IsEqualTo(hostIdentity.Fingerprint);

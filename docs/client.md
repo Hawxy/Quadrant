@@ -11,7 +11,7 @@ Phase 3 of the plan. The client shows each streamed host monitor in its own wind
 | `Quadrant.Input` | Host: `InputInjector` (SendInput) and `CursorWatcher`. Client: `KeyboardHook` (low-level keyboard hook). |
 | `Quadrant.Transport` | `InputSender`: the client's input datagrams. |
 | `Quadrant.Protocol` | `InputPacket` and `InputEvent`; the `CursorShape` and `CursorState` control messages. |
-| `Quadrant.Client` | The WinUI 3 shell: hosts on the local network, recent hosts, PIN pairing, the monitor picker, settings, session statistics, and hosting on this PC (`LocalAgent`). |
+| `Quadrant.Client` | The WinUI 3 shell: hosts on the local network and paired hosts, PIN pairing, the monitor picker, settings, session statistics, and sharing this PC (`LocalAgent`). |
 
 ## Decode and present
 
@@ -90,33 +90,37 @@ Each stream window draws a small overlay over the picture, in the style of Parse
 
 ## Finding hosts
 
-The shell lists hosts that advertise themselves on the local network (see [transport.md](transport.md#local-network-discovery)), live, under "On this network".
+The Connect page shows a card for each host this client has paired with, most recent first, then one for each other host advertising on the local network (see [transport.md](transport.md#local-network-discovery)), live.
 
-- A host the client has paired with appears under Recent hosts instead, marked as on this network. Connecting to it uses the address it was just found at, so a new DHCP lease does not matter.
+- A paired host found on the network is marked as on this network. Connecting to it uses the address it was just found at, so a new DHCP lease does not matter.
 - An unpaired host shows whether its pairing window is open, or that it runs another protocol version.
 - `Quadrant.StreamClient discover` prints the same list.
 
 ## Shell
 
-`Quadrant.exe` is an unpackaged WinUI 3 app on the Windows App SDK 2.5 runtime.
+`Quadrant.exe` is an unpackaged WinUI 3 app on the Windows App SDK 2.5 runtime: a `NavigationView` with Connect, Share this PC and Settings pages, under a `TitleBar` drawn into the window. Share this PC and Settings are built from the Windows Community Toolkit's `SettingsCard` and `SettingsExpander` (`CommunityToolkit.WinUI.Controls.SettingsControls` 8.3 preview 2, the first release that depends on the split `Microsoft.WindowsAppSDK.WinUI` package rather than the 1.x metapackage).
 
-- **Connect.** Enter an address, or pick a host on this network or a recent host. A host that has not paired with this client asks for the PIN the host shows under This PC (or in the agent's console or log).
-- **This PC.** "Let other PCs connect to this one" starts or stops the host agent on this PC.
+- **Connect.** Enter a name or address, or use a host's card (double-click, or Connect or Pair). The card's menu copies the address or forgets the host. While a session runs, a card at the top shows each stream's frame rate, latency and decode time, and a Disconnect button.
+- **Pairing.** A host that has not paired with this client shows a PIN only once the client connects. The shell then asks for it while the connection waits; Cancel ends the attempt on the host too.
+- **Share this PC.** "Let other PCs connect to this one" starts or stops the host agent on this PC. The page's menu entry has a dot while it runs.
   - The agent runs in its own process from the `Host` folder next to `Quadrant.exe` (the build copies it there; `AgentPath` in the settings overrides it). The agent the shell starts lives only as long as the shell. Closing the shell signals the agent's stop event and waits up to 5 s (`SafeProcessHandle.WaitForExitOrKillOnTimeout`). If the shell's process ends any other way, Windows ends the agent too, since it is started with `ProcessStartInfo.KillOnParentExit` (a job object). The switch is remembered, so the shell starts the agent again when it opens. An agent started by hand keeps running when the shell closes.
-  - While it runs, the section shows the host's name, its UDP ports, the pairing PIN while pairing is open, the connected client, and every address of this PC with the port, local network first. "Allow a new PC to pair" opens pairing with a new PIN.
+  - While it runs, the page shows whether pairing is on ("Allow pairing" turns it on until the next PC pairs), then the host's name, the connected client, its UDP ports, and every address of this PC, local network first, each with a copy button. The port shows only when it is not 47600.
+  - While another PC pairs, a banner over every page shows that PC's name and the PIN to enter there, and the taskbar button flashes until the window comes forward. The banner goes once the attempt ends.
   - The shell reads the agent's status file and signals its stop and pair events (see [host.md](host.md#steering-the-agent-from-the-app)). An agent that exits on its own shows its last log line; the log is `%LocalAppData%\Quadrant\Host\agent.log`.
   - An agent the shell cannot see into (the service's, or one with another data folder) shows as running elsewhere, and the switch is disabled.
-  - This PC's own host is left out of "On this network".
-- **Monitors.** The picker lists the host's monitors. Each chosen monitor opens in its own window, and the session panel shows each stream's frame rate, latency and decode time.
-- **Settings.** The bitrate ceiling, the least FEC and the client's name live in `%LocalAppData%\Quadrant\Client\settings.json`, beside `identity.txt` and `hosts.txt`. The client's certificate is in the user's certificate store, its key in the TPM.
-- **Forget** removes a host and its pairing.
+  - This PC's own host is left out of the Connect page.
+- **Monitors.** The picker lists the host's monitors. Each chosen monitor opens in its own window.
+- **Settings.** The bitrate ceiling, the least FEC and the client's name are saved as they change. They live in `%LocalAppData%\Quadrant\Client\settings.json`, beside `identity.txt` and `hosts.txt`. The client's certificate is in the user's certificate store, its key in the TPM.
+- **Forget** removes a host and its pairing, after asking.
 
 ## Running
+
+The stream tool asks for the PIN on the console when a host needs pairing; `--seconds` counts from the connection.
 
 ```
 Quadrant.Host.Agent serve [--input on|off|log]
 Quadrant.exe
-Quadrant.StreamClient connect <host[:port]> --view [--pin NNNNNN] [--monitors all|ids] [--seconds N] [--drop 0.03]
+Quadrant.StreamClient connect <host[:port]> --view [--monitors all|ids] [--seconds N] [--drop 0.03]
 Quadrant.StreamClient discover [--seconds N]
 ```
 
