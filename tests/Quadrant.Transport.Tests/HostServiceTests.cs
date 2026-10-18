@@ -36,6 +36,22 @@ public class HostServiceTests
     }
 
     [Test]
+    public async Task Sets_preferences_and_relays_a_refused_display_change()
+    {
+        var handler = new Handler();
+        var name = PipeName();
+        await using var pipe = new HostServicePipe(handler, () => ThisSession, e => throw e, name);
+
+        var status = await HostService.SendAsync(new ServiceRequest(ServiceCommand.SetPreferences, Preferences: new HostPreferences(TurnOffOtherScreens: false)), Environment.ProcessId, name, default);
+        var refused = await Assert.ThrowsAsync<HostServiceException>(() =>
+            HostService.SendAsync(new ServiceRequest(ServiceCommand.SetDisplay, Display: @"DISPLAY\ABC1234", Width: 3440, Height: 1440, RefreshMilliHertz: 120_000), Environment.ProcessId, name, default));
+
+        await Assert.That(status.Preferences!.TurnOffOtherScreens).IsFalse();
+        await Assert.That(refused!.Message).IsEqualTo("busy");
+        await Assert.That(refused.Unreachable).IsFalse();
+    }
+
+    [Test]
     public async Task Refuses_a_process_outside_the_console_session()
     {
         var handler = new Handler();
@@ -94,10 +110,22 @@ public class HostServiceTests
 
         public int PairingRequests => Volatile.Read(ref _pairingRequests);
 
-        public ServiceStatus Status() => new(_hosting, _agent, "The host exited: test", new DateTimeOffset(2026, 10, 17, 12, 0, 0, TimeSpan.Zero));
+        private volatile HostPreferences _preferences = new();
+
+        public ServiceStatus Status() => new(_hosting, _agent, "The host exited: test", new DateTimeOffset(2026, 10, 17, 12, 0, 0, TimeSpan.Zero), Preferences: _preferences);
 
         public void AllowPairing() => Interlocked.Increment(ref _pairingRequests);
 
         public void SetHosting(bool hosting) => _hosting = hosting;
+
+        public void SetPreferences(HostPreferences preferences) => _preferences = preferences;
+
+        public void SetDisplay(string instanceId, int width, int height, uint refreshMilliHertz, string? name) => throw new HostServiceException("busy", unreachable: false);
+
+        public void ConfirmDisplay(int trialId)
+        {
+        }
+
+        public void ClearDisplay(string instanceId) => throw new HostServiceException("busy", unreachable: false);
     }
 }

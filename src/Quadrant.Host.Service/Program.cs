@@ -7,7 +7,8 @@ namespace Quadrant.Host.Service;
 /// <summary>
 /// The host service: runs as SYSTEM and keeps one agent running in the interactive console session. Started from a
 /// console instead, it runs the agent as a child process in the current session, for development. <c>install</c> and
-/// <c>uninstall</c> (elevated) put it in Program Files and register it, or remove it.
+/// <c>uninstall</c> (elevated) put it in Program Files and register it, or remove it. <c>display</c> lists the
+/// monitors and changes their EDID overrides.
 /// </summary>
 internal static class Program
 {
@@ -19,6 +20,8 @@ internal static class Program
                 return Installer.Install(rest);
             case ["uninstall"]:
                 return Installer.Uninstall();
+            case ["display", .. var rest]:
+                return DisplayCommand.Execute(rest);
         }
 
         var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder(args);

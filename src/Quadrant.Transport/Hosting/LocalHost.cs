@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text.Json.Serialization;
 using Quadrant.Core.IO;
 using Quadrant.Transport.Control;
+using Quadrant.Transport.Security;
 
 namespace Quadrant.Transport.Hosting;
 
@@ -13,6 +14,10 @@ namespace Quadrant.Transport.Hosting;
 /// <param name="Client">The client streaming now.</param>
 public sealed record HostStatus(
     int ProcessId, string HostName, string Fingerprint, int ControlPort, int MediaPort, bool PairingOpen, PairingAttempt? Pairing, int PairedClients, string? Client);
+
+/// <summary>What the person at the host chose for sessions; the agent reads it as each session starts.</summary>
+/// <param name="TurnOffOtherScreens">While a session streams some monitors, the host's other screens turn off and their windows move onto the streamed ones.</param>
+public sealed record HostPreferences(bool TurnOffOtherScreens = true);
 
 /// <summary>
 /// How an app on this PC finds and steers the host agent: the agent's data directory, the status file it keeps
@@ -25,6 +30,8 @@ public static class LocalHost
     public const string AgentExecutable = AgentProcessName + ".exe";
 
     private const string StatusFile = "status.json";
+    private const string PreferencesFile = "preferences.json";
+    private const string TakeoverFile = "takeover.json";
 
     /// <summary>The data directory of an agent started by a user, by hand or from the app.</summary>
     public static string UserDataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Quadrant", "Host");
@@ -45,6 +52,15 @@ public static class LocalHost
     public static HostStatus? ReadStatus(string dataDirectory) => JsonFile.Load(Path.Combine(dataDirectory, StatusFile), HostStatusJson.Default.HostStatus);
 
     public static void DeleteStatus(string dataDirectory) => File.Delete(Path.Combine(dataDirectory, StatusFile));
+
+    public static HostPreferences ReadPreferences(string dataDirectory) =>
+        JsonFile.Load(Path.Combine(dataDirectory, PreferencesFile), HostStatusJson.Default.HostPreferences) ?? new HostPreferences();
+
+    public static void WritePreferences(string dataDirectory, HostPreferences preferences) =>
+        JsonFile.Save(Path.Combine(SecureDirectory.Prepare(dataDirectory), PreferencesFile), preferences, HostStatusJson.Default.HostPreferences);
+
+    /// <summary>Where the agent keeps the display layout from before a session turned screens off, until it is restored.</summary>
+    public static string TakeoverFilePath(string dataDirectory) => Path.Combine(dataDirectory, TakeoverFile);
 
     /// <summary>Why an agent that was not asked to stop exited: the last line of its log, or its exit code.</summary>
     public static string ExitReason(string logFile, int exitCode) =>
@@ -94,4 +110,5 @@ public static class LocalHost
 }
 
 [JsonSerializable(typeof(HostStatus))]
+[JsonSerializable(typeof(HostPreferences))]
 internal sealed partial class HostStatusJson : JsonSerializerContext;

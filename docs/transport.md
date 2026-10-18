@@ -39,7 +39,7 @@ QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control
 
 ### Session
 
-After authentication the host sends `MonitorList`; the client answers `StartStreams` with the monitor ids, its bitrate ceiling, FEC floor and datagram size. The host then sends `SessionStarted` with the media port (control port + 1) and two fresh AES-256 keys, one per direction. A `StreamStarted` per monitor follows. `Ping`/`Pong` on the control stream give the clock offset for latency figures, and `CursorShape`/`CursorState` carry the host's cursor.
+After authentication the host sends `MonitorList`. On its first connection, the client may first send `MatchDisplays`, and the host answers with a new `MonitorList` and `DisplaysMatched` (see [displays.md](displays.md#matching-a-clients-monitors)). The client answers `StartStreams` with the monitor ids, its bitrate ceiling, FEC floor and datagram size. The host then sends `SessionStarted` with the media port (control port + 1) and two fresh AES-256 keys, one per direction. A `StreamStarted` per monitor follows. `Ping`/`Pong` on the control stream give the clock offset for latency figures, and `CursorShape`/`CursorState` carry the host's cursor.
 
 During the session the client can change its streams:
 

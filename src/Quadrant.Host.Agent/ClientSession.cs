@@ -6,6 +6,7 @@ using Quadrant.Input;
 using Quadrant.Protocol;
 using Quadrant.Transport.Congestion;
 using Quadrant.Transport.Control;
+using Quadrant.Transport.Hosting;
 using Quadrant.Transport.Media;
 
 namespace Quadrant.Host.Agent;
@@ -15,11 +16,14 @@ namespace Quadrant.Host.Agent;
 /// switching and closing streams as the client asks), steers each stream from the client's feedback (bitrate, FEC,
 /// recovery), replays the client's keyboard and mouse, and tells the client which cursor to show, until the client
 /// leaves or the agent stops. A stream whose monitor changes mode, moves to another output, or whose GPU device is
-/// lost is replaced by a new one on the same monitor, so the client's window stays.
+/// lost is replaced by a new one on the same monitor, so the client's window stays. Before streaming, the client may
+/// have the host's managed displays take its monitors' modes, and the streamed monitors become the host's desktop
+/// (<see cref="SessionScreens"/>).
 /// </summary>
 /// <param name="takenOver">Cancelled when the same client connects again, which ends this session in favour of the new one.</param>
 internal sealed class ClientSession(
-    HostConnection connection, MonitorCatalog catalog, MediaSocket media, ServeOptions options, AgentLifetime lifetime, CancellationToken takenOver) : IHostMediaEvents, IInputLayout
+    HostConnection connection, MonitorCatalog catalog, MediaSocket media, ServeOptions options, AgentLifetime lifetime, SessionScreens screens, CancellationToken takenOver)
+    : IHostMediaEvents, IInputLayout
 {
     private const int CursorIntervalMilliseconds = 16;
 
@@ -45,22 +49,21 @@ internal sealed class ClientSession(
 
     private string Who => $"{connection.ClientName} ({connection.RemoteEndPoint})";
 
+    /// <summary>The client ended the session itself, rather than dropping or being turned away.</summary>
+    public bool ClientLeft { get; private set; }
+
     public async Task RunAsync()
     {
         var control = connection.Control;
         using var session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, takenOver);
         try
         {
-            var monitors = catalog.Monitors();
-            _monitors = monitors;
-            await control.SendAsync(Offer(monitors), session.Token);
-            using var startTimeout = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
-            startTimeout.CancelAfter(StartTimeout);
-            var start = await control.ReceiveAsync<StartStreams>(startTimeout.Token);
+            await OfferAsync(session.Token);
+            var (start, matched) = await AwaitStartAsync(session.Token);
             var selected = new List<AgentMonitor>();
             foreach (var id in start.MonitorIds)
             {
-                if (monitors.Find(m => m.Id == id) is not { } monitor)
+                if (_monitors.FirstOrDefault(m => m.Id == id) is not { } monitor)
                     throw new ControlProtocolException($"The host has no monitor {id}.");
 
                 selected.Add(monitor);
@@ -68,6 +71,8 @@ internal sealed class ClientSession(
 
             if (selected.Count == 0)
                 throw new ControlProtocolException("Choose at least one monitor to stream.");
+
+            selected = await ShowSelectedAsync(selected, matched, session.Token);
 
             var maxBps = (long)(options.MaxMbps * 1_000_000);
             if (start.MaxBitrateKbps > 0)
@@ -129,6 +134,7 @@ internal sealed class ClientSession(
         }
         catch (Exception e) when (e is SessionEndedException or OperationCanceledException or QuicException or EndOfStreamException or IOException)
         {
+            ClientLeft = e is SessionEndedException { ClientLeft: true };
             if (takenOver.IsCancellationRequested)
             {
                 Console.WriteLine($"Session with {Who} handed over to the client's new connection.");
@@ -161,6 +167,73 @@ internal sealed class ClientSession(
             _input?.Dispose();
             _streamsLock.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Waits for the client's <see cref="StartStreams"/>. A <see cref="MatchDisplays"/> before it, once per session,
+    /// gives the host's managed displays the client's modes first, then lists the monitors again.
+    /// </summary>
+    private async Task<(StartStreams Start, MatchOutcome? Matched)> AwaitStartAsync(CancellationToken cancellationToken)
+    {
+        MatchOutcome? matched = null;
+        while (true)
+        {
+            using var startTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            startTimeout.CancelAfter(StartTimeout);
+            switch (await connection.Control.ReceiveAsync(startTimeout.Token))
+            {
+                case StartStreams start:
+                    return (start, matched);
+                case MatchDisplays match when matched is null:
+                    Console.WriteLine($"Session with {Who}: matching {match.Displays.Count} client monitor(s).");
+                    matched = await DisplayMatching.MatchAsync(match.Displays, connection.ClientFingerprint, Path.Combine(options.DataDirectory, "display-pairings.json"), cancellationToken);
+
+                    // A GPU restart loses every device the catalog made.
+                    if (matched.Restarted)
+                        catalog.Reset();
+
+                    var listed = await OfferAsync(cancellationToken);
+                    await connection.Control.SendAsync(new DisplaysMatched([.. matched.Matches.Select(m => new DisplayMatch(
+                        m.ClientIndex, m.SourceName is { } name ? listed.Find(a => a.Output.Name == name)?.Id ?? "" : "", m.Reason ?? ""))]), cancellationToken);
+                    break;
+                case ErrorMessage error:
+                    throw new SessionEndedException(error.Message, clientLeft: true);
+                case var other:
+                    throw new ControlProtocolException($"Expected StartStreams but received {other.Type}.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Makes the selected monitors the host's whole desktop, as the host's preferences ask, arranged as the client's
+    /// monitors are when they were matched. Returns the selected monitors as they are attached afterwards.
+    /// </summary>
+    private async Task<List<AgentMonitor>> ShowSelectedAsync(List<AgentMonitor> selected, MatchOutcome? matched, CancellationToken cancellationToken)
+    {
+        var turnOff = LocalHost.ReadPreferences(options.DataDirectory).TurnOffOtherScreens;
+        if (!turnOff && matched is not { Positions.Count: > 0 })
+            return selected;
+
+        var names = selected.Select(m => m.Output.Name).ToList();
+        var primary = matched?.Primary is { } p && names.Contains(p, StringComparer.OrdinalIgnoreCase) ? p : names[0];
+        if (screens.Show(connection.ClientFingerprint, names, primary, matched?.Positions, turnOff) is { } problem)
+        {
+            Console.WriteLine($"Session with {Who}: {problem}");
+            await connection.Control.SendAsync(new Notice(problem), cancellationToken);
+            return selected;
+        }
+
+        var now = await OfferAsync(cancellationToken);
+        return [.. selected.Select(m => now.Find(m.IsSame) ?? throw new ControlProtocolException($"{m.Label} went away while the host's screens were arranged."))];
+    }
+
+    /// <summary>Lists the monitors and offers them to the client; requests name monitors from this list.</summary>
+    private async Task<List<AgentMonitor>> OfferAsync(CancellationToken cancellationToken)
+    {
+        var monitors = catalog.Monitors();
+        _monitors = monitors;
+        await connection.Control.SendAsync(Offer(monitors), cancellationToken);
+        return monitors;
     }
 
     private static MonitorList Offer(IReadOnlyList<AgentMonitor> monitors)
@@ -284,7 +357,7 @@ internal sealed class ClientSession(
                     await connection.Control.SendAsync(new Notice(PressCtrlAltDel()), cancellationToken);
                     break;
                 case ErrorMessage error:
-                    throw new SessionEndedException(error.Message);
+                    throw new SessionEndedException(error.Message, clientLeft: true);
             }
         }
     }
@@ -707,7 +780,11 @@ internal sealed class ClientSession(
     };
 
     /// <summary>The client said why it left, or went silent.</summary>
-    private sealed class SessionEndedException(string message) : Exception(message);
+    /// <param name="clientLeft">The client ended the session itself, rather than going silent.</param>
+    private sealed class SessionEndedException(string message, bool clientLeft = false) : Exception(message)
+    {
+        public bool ClientLeft => clientLeft;
+    }
 
     private sealed class SessionStream(byte id, AgentMonitor monitor, StreamPipeline pipeline, StreamMonitor metrics, VideoPacketizer packetizer, double pixelRate)
     {

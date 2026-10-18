@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using Microsoft.Win32.SafeHandles;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.Security;
@@ -27,11 +28,11 @@ public static unsafe class SessionProcess
 
     /// <summary>
     /// Starts <paramref name="path"/> in session <paramref name="sessionId"/> on the interactive desktop (winsta0\default)
-    /// with a copy of this process's token moved to that session, and returns its process id. Run from a SYSTEM service,
+    /// with a copy of this process's token moved to that session, and returns a handle to it. Run from a SYSTEM service,
     /// the process runs as SYSTEM in the user's session, so it can later switch to the secure desktop. Moving a token to
     /// another session needs SeTcbPrivilege, which only SYSTEM holds.
     /// </summary>
-    public static int StartWithOwnToken(uint sessionId, string path, string arguments, string workingDirectory)
+    public static SafeProcessHandle StartWithOwnToken(uint sessionId, string path, string arguments, string workingDirectory)
     {
         HANDLE token;
         if (!PInvoke.OpenProcessToken(PInvoke.GetCurrentProcess(), TOKEN_ACCESS_MASK.TOKEN_ALL_ACCESS, &token))
@@ -63,8 +64,7 @@ public static unsafe class SessionProcess
                 }
 
                 PInvoke.CloseHandle(process.hThread);
-                PInvoke.CloseHandle(process.hProcess);
-                return (int)process.dwProcessId;
+                return new SafeProcessHandle(process.hProcess, ownsHandle: true);
             }
             finally
             {

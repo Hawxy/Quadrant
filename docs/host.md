@@ -1,6 +1,6 @@
 # Host: stream pipeline, agent and service
 
-Phases 1 and 5 of the plan: the pipeline, and keeping it running through secure desktops, mode changes and GPU resets. Until the virtual display driver phase, the host streams its existing monitors. A host without monitors of its own, or one on Arm where the driver cannot install, can use dummy plugs; see [dummy-plugs.md](dummy-plugs.md).
+Phases 1 and 5 of the plan: the pipeline, and keeping it running through secure desktops, mode changes and GPU resets. Until the virtual display driver phase, the host streams its existing monitors. A host without monitors of its own, or one on Arm where the driver cannot install, can use dummy plugs; see [dummy-plugs.md](dummy-plugs.md). Giving displays their modes through EDID overrides, matching a client's monitors, and turning the other screens off during a session are in [displays.md](displays.md).
 
 ## Components
 

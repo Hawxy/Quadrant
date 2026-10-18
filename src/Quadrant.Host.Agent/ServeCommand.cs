@@ -51,7 +51,7 @@ internal sealed class ServeOptions
         }
     }
 
-    private static string DefaultDataDirectory => IsSystem ? LocalHost.MachineDataDirectory : LocalHost.UserDataDirectory;
+    public static string DefaultDataDirectory => IsSystem ? LocalHost.MachineDataDirectory : LocalHost.UserDataDirectory;
 }
 
 /// <summary>
@@ -79,6 +79,10 @@ internal static class ServeCommand
     {
         using var catalog = new MonitorCatalog();
         SecureDirectory.Prepare(options.DataDirectory);
+        using var screens = new SessionScreens(LocalHost.TakeoverFilePath(options.DataDirectory));
+        if (screens.RecoverLeftover() is { } recovered)
+            Console.WriteLine(recovered);
+
         using var identity = Identity.LoadOrCreate(
             Path.Combine(options.DataDirectory, "identity.txt"), options.HostName, ServeOptions.IsSystem ? StoreLocation.LocalMachine : StoreLocation.CurrentUser, IdentityRole.Server);
         var clients = new TrustStore(Path.Combine(options.DataDirectory, "clients.txt"));
@@ -125,7 +129,7 @@ internal static class ServeCommand
         Publish();
         try
         {
-            await ServeAsync(listener, catalog, media, pairing, options, lifetime, name =>
+            await ServeAsync(listener, catalog, media, pairing, options, lifetime, screens, name =>
             {
                 client = name;
                 Publish();
@@ -141,7 +145,8 @@ internal static class ServeCommand
 
     /// <param name="clientChanged">The connected client's name, or null once it leaves.</param>
     private static async Task ServeAsync(
-        HostListener listener, MonitorCatalog catalog, MediaSocket media, PairingWindow pairing, ServeOptions options, AgentLifetime lifetime, Action<string?> clientChanged)
+        HostListener listener, MonitorCatalog catalog, MediaSocket media, PairingWindow pairing, ServeOptions options, AgentLifetime lifetime, SessionScreens screens,
+        Action<string?> clientChanged)
     {
         HostConnection? next = null;
         while (!lifetime.IsStopping)
@@ -167,9 +172,16 @@ internal static class ServeCommand
                 using var busy = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 using var takenOver = new CancellationTokenSource();
                 var turnAway = TurnAwayAsync(listener, connection.ClientFingerprint, takenOver, busy.Token);
-                await new ClientSession(connection, catalog, media, options, lifetime, takenOver.Token).RunAsync();
+                var session = new ClientSession(connection, catalog, media, options, lifetime, screens, takenOver.Token);
+                await session.RunAsync();
                 await busy.CancelAsync();
                 next = await turnAway;
+
+                // A client that dropped may reconnect to its monitors as it left them; one that left gets the screens back now.
+                if (session.ClientLeft || lifetime.IsStopping)
+                    screens.Release();
+                else if (next is null)
+                    screens.ReleaseLater();
                 clientChanged(null);
             }
         }

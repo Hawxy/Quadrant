@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using Microsoft.Win32.SafeHandles;
+using Quadrant.Display;
 using Quadrant.Interop;
 using Quadrant.Transport.Hosting;
 
@@ -8,11 +10,14 @@ namespace Quadrant.Client;
 /// <summary>
 /// The Quadrant service on this PC, as the shell sees and steers it. Whether it is installed and running comes from
 /// Windows; everything else from the service's pipe, which answers only the app at the console. Installing, updating
-/// and removing it run the service exe in the app's Host folder as an administrator.
+/// and removing it run the service exe in the app's Host folder as an administrator. Display changes run in the
+/// service, with no UAC prompt.
 /// </summary>
 internal sealed class ServiceHost : IHostControl
 {
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan DisplayTimeout = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan DisplayPoll = TimeSpan.FromMilliseconds(250);
 
     // ERROR_CANCELLED: the user declined the UAC prompt.
     private const int Cancelled = 1223;
@@ -63,7 +68,7 @@ internal sealed class ServiceHost : IHostControl
         }
 
         var state = !status.Hosting ? HostingState.Off : status.Agent is null ? HostingState.Starting : HostingState.Running;
-        return new HostView(state, status.Agent, failure);
+        return new HostView(state, status.Agent, failure, Preferences: status.Preferences);
     }
 
     /// <summary>Starts the service first if it was stopped, which interactive users may.</summary>
@@ -76,6 +81,57 @@ internal sealed class ServiceHost : IHostControl
     });
 
     public Task AllowPairingAsync() => Task.Run(() => SendAsync(HostService.AllowPairingAsync));
+
+    public Task SetPreferencesAsync(HostPreferences preferences) => Task.Run(() => SendAsync(pid => HostService.SetPreferencesAsync(pid, preferences)));
+
+    public Task<DisplayChangeResult?> SetDisplayAsync(string instanceId, DisplayMode mode, string? name, ConfirmChange confirm) =>
+        FollowAsync(pid => HostService.SetDisplayAsync(pid, instanceId, mode.Width, mode.Height, mode.RefreshMilliHertz, name), confirm);
+
+    public Task<DisplayChangeResult?> ClearDisplayAsync(string instanceId) => FollowAsync(pid => HostService.ClearDisplayAsync(pid, instanceId), confirm: null);
+
+    /// <summary>Starts a display change in the service and follows it to the end, asking <paramref name="confirm"/> when the service waits for it.</summary>
+    private static Task<DisplayChangeResult?> FollowAsync(Func<int, Task<ServiceStatus>> request, ConfirmChange? confirm) => Task.Run<DisplayChangeResult?>(async () =>
+    {
+        ServiceStatus status;
+        try
+        {
+            status = await SendAsync(request).ConfigureAwait(false);
+        }
+        catch (HostServiceException e)
+        {
+            return new DisplayChangeResult(DisplayChangeOutcome.Refused, e.Message);
+        }
+
+        var trialId = status.Display?.Id ?? 0;
+        var asked = false;
+        var started = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(started) < DisplayTimeout)
+        {
+            if (status.Display is not { } trial || trial.Id != trialId)
+                return new DisplayChangeResult(DisplayChangeOutcome.Refused, "The Quadrant service lost track of the display change.");
+
+            switch (trial.State)
+            {
+                case DisplayTrialState.Kept:
+                    return new DisplayChangeResult(DisplayChangeOutcome.Kept, trial.Message ?? "Done.");
+                case DisplayTrialState.Reverted:
+                    return new DisplayChangeResult(DisplayChangeOutcome.Reverted, trial.Message ?? "The change was put back.");
+                case DisplayTrialState.Refused:
+                    return new DisplayChangeResult(DisplayChangeOutcome.Refused, trial.Message ?? "The change was refused.");
+                case DisplayTrialState.AwaitingConfirmation when !asked && confirm is not null:
+                    asked = true;
+                    if (await DisplayChange.AskAsync(confirm, DisplayChangeOptions.DefaultConfirmTimeout).ConfigureAwait(false))
+                        status = await SendAsync(pid => HostService.ConfirmDisplayAsync(pid, trialId)).ConfigureAwait(false);
+
+                    continue;
+            }
+
+            await Task.Delay(DisplayPoll).ConfigureAwait(false);
+            status = await SendAsync(HostService.StatusAsync).ConfigureAwait(false);
+        }
+
+        return new DisplayChangeResult(DisplayChangeOutcome.Refused, "The Quadrant service did not finish the display change.");
+    });
 
     /// <summary>Installs or updates the service; null when the user declined the UAC prompt, else the exit code.</summary>
     public static Task<int?> InstallAsync(bool allowCtrlAltDel) => RunElevatedAsync(allowCtrlAltDel ? ["install", "--allow-ctrl-alt-del"] : ["install"]);
@@ -119,7 +175,7 @@ internal sealed class ServiceHost : IHostControl
     /// Sends a request to the service, waiting up to a few seconds while it cannot be reached: its pipe appears a
     /// moment after the service starts. A refusal is final.
     /// </summary>
-    private static async Task SendAsync(Func<int, Task<ServiceStatus>> request)
+    private static async Task<ServiceStatus> SendAsync(Func<int, Task<ServiceStatus>> request)
     {
         var started = Stopwatch.GetTimestamp();
         while (true)
@@ -130,8 +186,7 @@ internal sealed class ServiceHost : IHostControl
                 if (info.State != ServiceState.Running)
                     throw new HostServiceException("The Quadrant service is not running.", unreachable: true);
 
-                await request(info.ProcessId).ConfigureAwait(false);
-                return;
+                return await request(info.ProcessId).ConfigureAwait(false);
             }
             catch (HostServiceException e) when (e.Unreachable && Stopwatch.GetElapsedTime(started) < StartTimeout)
             {
@@ -141,6 +196,13 @@ internal sealed class ServiceHost : IHostControl
     }
 
     private static async Task<int?> RunElevatedAsync(string[] args)
+    {
+        using var process = StartElevated(args);
+        return process is null ? null : (await process.WaitForExitAsync()).ExitCode;
+    }
+
+    /// <summary>Starts the service exe in the app's Host folder as an administrator; null when the user declined the UAC prompt.</summary>
+    internal static SafeProcessHandle? StartElevated(IEnumerable<string> args)
     {
         var start = new ProcessStartInfo(Path.Combine(LocalAgent.HostDirectory, HostService.ExecutableName))
         {
@@ -154,9 +216,7 @@ internal sealed class ServiceHost : IHostControl
 
         try
         {
-            using var process = Process.Start(start)!;
-            await process.WaitForExitAsync();
-            return process.ExitCode;
+            return SafeProcessHandle.Start(start);
         }
         catch (Win32Exception e) when (e.NativeErrorCode == Cancelled)
         {

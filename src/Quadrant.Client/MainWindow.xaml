@@ -204,6 +204,20 @@
                             </Button>
                         </toolkit:SettingsCard>
 
+                        <TextBlock Style="{StaticResource SectionHeaderStyle}" Text="Screens" />
+                        <toolkit:SettingsCard
+                            x:Name="TakeOverCard"
+                            Description="Windows moves their windows onto the monitors being streamed, and the screens come back when the session ends. Win+P brings them back at any time."
+                            Header="Turn off this PC's other screens while streaming"
+                            HeaderIcon="{ui:FontIcon Glyph=&#xE7F4;}">
+                            <ToggleSwitch x:Name="TakeOverSwitch" AutomationProperties.Name="Turn off this PC's other screens while streaming" OffContent="Off" OnContent="On" Toggled="OnTakeOverToggled" />
+                        </toolkit:SettingsCard>
+                        <toolkit:SettingsExpander
+                            x:Name="DisplaysExpander"
+                            Description="Give a dummy plug the mode of the monitor it stands in for, with an EDID override. Each change needs an administrator, and goes back on its own unless you keep it."
+                            Header="Displays"
+                            HeaderIcon="{ui:FontIcon Glyph=&#xE7F8;}" />
+
                         <StackPanel x:Name="HostDetails" Spacing="4" Visibility="Collapsed">
                             <TextBlock Style="{StaticResource SectionHeaderStyle}" Text="Pairing" />
                             <toolkit:SettingsCard x:Name="PairingCard" HeaderIcon="{ui:FontIcon Glyph=&#xE8D7;}">
@@ -268,6 +282,12 @@
                         </toolkit:SettingsCard>
                         <toolkit:SettingsCard Header="Error correction (%)" Description="The least extra data sent so lost packets can be rebuilt. More copes better with a lossy network." HeaderIcon="{ui:FontIcon Glyph=&#xEA18;}">
                             <NumberBox x:Name="FecBox" Width="140" AutomationProperties.Name="Error correction in percent" Maximum="50" Minimum="0" SmallChange="5" SpinButtonPlacementMode="Compact" ValueChanged="OnSettingChanged" />
+                        </toolkit:SettingsCard>
+                        <toolkit:SettingsCard
+                            Description="A host whose dummy plugs Quadrant manages gives them this PC's monitors' modes and arrangement before streaming."
+                            Header="Match my monitors on the host"
+                            HeaderIcon="{ui:FontIcon Glyph=&#xE7F8;}">
+                            <ToggleSwitch x:Name="MatchSwitch" AutomationProperties.Name="Match my monitors on the host" OffContent="Off" OnContent="On" Toggled="OnMatchToggled" />
                         </toolkit:SettingsCard>
 
                         <TextBlock Style="{StaticResource SectionHeaderStyle}" Text="This PC" />

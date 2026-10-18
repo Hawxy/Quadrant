@@ -4,6 +4,7 @@
     <PublishAot>true</PublishAot>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\Quadrant.Display\Quadrant.Display.csproj" />
     <ProjectReference Include="..\Quadrant.Interop\Quadrant.Interop.csproj" />
     <ProjectReference Include="..\Quadrant.Transport\Quadrant.Transport.csproj" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />

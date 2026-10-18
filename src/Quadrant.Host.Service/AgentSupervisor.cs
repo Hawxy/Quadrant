@@ -3,6 +3,8 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
+using Quadrant.Display;
 using Quadrant.Interop;
 using Quadrant.Transport.Hosting;
 using Quadrant.Transport.Security;
@@ -12,7 +14,8 @@ namespace Quadrant.Host.Service;
 /// <summary>
 /// Keeps one agent running in the session at the console: starts it, restarts it with backoff when it exits, and moves
 /// it when the console session changes (user switching, remote session takeover). As a service, it runs the agent only
-/// while hosting is on, and the app at the console steers it through <see cref="HostServicePipe"/>.
+/// while hosting is on, and the app at the console steers it through <see cref="HostServicePipe"/>: hosting, the
+/// agent's preferences, and display changes (<see cref="DisplayTrials"/>).
 /// </summary>
 internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, IConfiguration configuration) : BackgroundService, IHostServiceHandler
 {
@@ -24,6 +27,8 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
 
     private readonly SemaphoreSlim _wake = new(0);
     private readonly Lock _lock = new();
+    private readonly DisplayTrials _displays = new(logger);
+    private HostPreferences _preferences = LocalHost.ReadPreferences(LocalHost.MachineDataDirectory);
     private bool _hosting = true;
     private Agent? _agent;
     private string? _failure;
@@ -36,7 +41,7 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
         lock (_lock)
         {
             agent = _agent?.ProcessId;
-            status = new ServiceStatus(_hosting, null, _failure, _failedAt);
+            status = new ServiceStatus(_hosting, null, _failure, _failedAt, _displays.Current, _preferences);
         }
 
         // The agent's own status, read outside the lock so the supervisor never waits on the file.
@@ -66,6 +71,22 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
         _wake.Release();
     }
 
+    public void SetPreferences(HostPreferences preferences)
+    {
+        lock (_lock)
+        {
+            _preferences = preferences;
+            LocalHost.WritePreferences(LocalHost.MachineDataDirectory, preferences);
+        }
+    }
+
+    public void SetDisplay(string instanceId, int width, int height, uint refreshMilliHertz, string? name) =>
+        _displays.Set(instanceId, new DisplayMode(width, height, refreshMilliHertz), name);
+
+    public void ConfirmDisplay(int trialId) => _displays.Confirm(trialId);
+
+    public void ClearDisplay(string instanceId) => _displays.Clear(instanceId);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var asService = WindowsServiceHelpers.IsWindowsService();
@@ -77,7 +98,10 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
 
         // From a console, for development, the agent always runs and no app steers it.
         if (asService)
+        {
             _hosting = ServiceSettings.Load().Hosting;
+            _ = Task.Run(_displays.Recover, stoppingToken);
+        }
 
         Log.Supervising(logger, launch.Path, asService ? "service" : "console");
         await using var pipe = asService ? new HostServicePipe(this, SessionProcess.ActiveConsoleSession, e => Log.PipeFailed(logger, e)) : null;
@@ -94,10 +118,10 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
 
                 if (_agent is { } agent)
                 {
-                    if (agent.HasExited)
+                    if (agent.Exit is { } exit)
                     {
-                        Log.AgentExited(logger, agent.ProcessId, agent.ExitCode);
-                        var reason = LocalHost.ExitReason(agent.LogFile, agent.ExitCode);
+                        Log.AgentExited(logger, agent.ProcessId, exit.ExitCode);
+                        var reason = LocalHost.ExitReason(agent.LogFile, exit.ExitCode);
                         lock (_lock)
                         {
                             _failure = reason;
@@ -205,14 +229,14 @@ internal sealed class Agent : IDisposable
 {
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(5);
 
-    private readonly Process _process;
+    private readonly SafeProcessHandle _process;
     private readonly EventWaitHandle _stop;
     private readonly EventWaitHandle? _pair;
     private readonly EventWaitHandle? _secureAttention;
     private readonly RegisteredWaitHandle? _secureAttentionWait;
     private readonly long _started = Stopwatch.GetTimestamp();
 
-    private Agent(Process process, EventWaitHandle stop, EventWaitHandle? pair, EventWaitHandle? secureAttention, uint session, string logFile)
+    private Agent(SafeProcessHandle process, EventWaitHandle stop, EventWaitHandle? pair, EventWaitHandle? secureAttention, uint session, string logFile)
     {
         _process = process;
         _stop = stop;
@@ -224,15 +248,14 @@ internal sealed class Agent : IDisposable
             _secureAttentionWait = ThreadPool.RegisterWaitForSingleObject(secureAttention, (_, _) => SecureAttention.SendFromService(), null, Timeout.Infinite, executeOnlyOnce: false);
     }
 
-    public int ProcessId => _process.Id;
+    public int ProcessId => _process.ProcessId;
 
     public uint Session { get; }
 
     public string LogFile { get; }
 
-    public bool HasExited => _process.HasExited;
-
-    public int ExitCode => _process.ExitCode;
+    /// <summary>How the agent exited, or null while it runs.</summary>
+    public ProcessExitStatus? Exit => _process.TryWaitForExit(TimeSpan.Zero, out var exit) ? exit : null;
 
     public TimeSpan Uptime => Stopwatch.GetElapsedTime(_started);
 
@@ -256,16 +279,9 @@ internal sealed class Agent : IDisposable
                 arguments += $" --sas-event {sasName} --pair-event {pairName}";
 
             var directory = System.IO.Path.GetDirectoryName(launch.Path)!;
-            Process process;
-            if (launch.AsService)
-            {
-                process = Process.GetProcessById(SessionProcess.StartWithOwnToken(session, launch.Path, arguments, directory));
-            }
-            else
-            {
-                process = Process.Start(new ProcessStartInfo(launch.Path, arguments) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = directory })
-                    ?? throw new InvalidOperationException($"{launch.Path} did not start.");
-            }
+            var process = launch.AsService
+                ? SessionProcess.StartWithOwnToken(session, launch.Path, arguments, directory)
+                : SafeProcessHandle.Start(new ProcessStartInfo(launch.Path, arguments) { CreateNoWindow = true, WorkingDirectory = directory, InheritedHandles = [] });
 
             return new Agent(process, stop, pair, secureAttention, session, logFile);
         }
@@ -285,8 +301,7 @@ internal sealed class Agent : IDisposable
     public void Stop()
     {
         _stop.Set();
-        if (!_process.WaitForExit(StopTimeout))
-            _process.Kill();
+        _process.WaitForExitOrKillOnTimeout(StopTimeout);
     }
 
     public void Dispose()

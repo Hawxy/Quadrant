@@ -1,0 +1,14 @@
+GetDisplayConfigBufferSizes
+QueryDisplayConfig
+DisplayConfigGetDeviceInfo
+SetDisplayConfig
+DISPLAYCONFIG_TARGET_DEVICE_NAME
+DISPLAYCONFIG_SOURCE_DEVICE_NAME
+DISPLAYCONFIG_DEVICE_INFO_TYPE
+DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY
+CM_Locate_DevNode
+CM_Get_Parent
+CM_Disable_DevNode
+CM_Enable_DevNode
+CM_Get_Device_ID
+CONFIGRET

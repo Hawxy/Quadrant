@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Text;
+using CommunityToolkit.WinUI.Controls;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
@@ -11,6 +12,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Quadrant.Display;
 using Quadrant.Interop;
 using Quadrant.Protocol;
 using Quadrant.Transport.Control;
@@ -18,6 +20,7 @@ using Quadrant.Transport.Discovery;
 using Quadrant.Transport.Hosting;
 using Quadrant.Transport.Security;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Globalization.NumberFormatting;
 using VirtualKey = Windows.System.VirtualKey;
 
 namespace Quadrant.Client;
@@ -26,7 +29,9 @@ namespace Quadrant.Client;
 /// The shell. Connect lists the hosts this PC paired with and the ones on the local network, connects (asking for the
 /// PIN a new host shows), chooses monitors and shows the running session; each stream shows in its own window, which
 /// <see cref="RemoteSession"/> opens. Share this PC turns hosting on and off and shows how to reach this PC; while
-/// another PC pairs with it, every page shows the PIN to enter there. Settings holds the stream settings.
+/// another PC pairs with it, every page shows the PIN to enter there. Its Screens section chooses whether a session
+/// turns the other screens off, and gives this PC's displays (dummy plugs) a mode through an EDID override, which goes
+/// back on its own unless the user keeps it. Settings holds the stream settings.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
@@ -49,6 +54,11 @@ public sealed partial class MainWindow : Window
     private bool _refreshing;
     private string _addresses = "";
     private long _addressesAt;
+    private List<(DisplayTarget Target, EdidOverride? Override)> _displays = [];
+    private string _displaysKey = "";
+    private long _displaysAt;
+    private bool _updatingTakeOver;
+    private bool _displayBusy;
 
     public MainWindow()
     {
@@ -66,6 +76,7 @@ public sealed partial class MainWindow : Window
         MbpsBox.Value = _settings.MaxMbps;
         FecBox.Value = _settings.FecPercent;
         NameBox.Text = _settings.ClientName;
+        MatchSwitch.IsOn = _settings.MatchMonitors;
         HostsRepeater.ItemsSource = _hosts;
         _statsTimer = DispatcherQueue.CreateTimer();
         _statsTimer.Interval = TimeSpan.FromSeconds(1);
@@ -102,6 +113,8 @@ public sealed partial class MainWindow : Window
         ConnectPage.Visibility = page == "Connect" ? Visibility.Visible : Visibility.Collapsed;
         HostPage.Visibility = page == "Host" ? Visibility.Visible : Visibility.Collapsed;
         SettingsPage.Visibility = page == "Settings" ? Visibility.Visible : Visibility.Collapsed;
+        if (page == "Host")
+            RefreshDisplays(force: true);
     }
 
     private async void OnHostingToggled(object sender, RoutedEventArgs e)
@@ -307,8 +320,296 @@ public sealed partial class MainWindow : Window
         if (status is not null)
             ShowHostDetails(status);
 
+        _updatingTakeOver = true;
+        TakeOverSwitch.IsOn = view.Preferences?.TurnOffOtherScreens ?? new HostPreferences().TurnOffOtherScreens;
+        TakeOverSwitch.IsEnabled = view.Preferences is not null;
+        _updatingTakeOver = false;
+        if (HostPage.Visibility == Visibility.Visible)
+            RefreshDisplays(force: false);
+
         ShowPairingAttempt(status?.Pairing);
     }
+
+    private async void OnTakeOverToggled(object sender, RoutedEventArgs e)
+    {
+        if (_updatingTakeOver)
+            return;
+
+        try
+        {
+            await _host.SetPreferencesAsync(new HostPreferences(TakeOverSwitch.IsOn));
+        }
+        catch (Exception ex) when (IsHostError(ex))
+        {
+            Show(InfoBarSeverity.Error, $"Could not change whether sessions turn off this PC's other screens: {ex.Message}");
+        }
+    }
+
+    private void OnMatchToggled(object sender, RoutedEventArgs e)
+    {
+        if (!_ready)
+            return;
+
+        _settings.MatchMonitors = MatchSwitch.IsOn;
+        _settings.Save();
+    }
+
+    /// <summary>Lists this PC's displays and their EDIDs, every few seconds while the page shows; cards are rebuilt only on a change.</summary>
+    private async void RefreshDisplays(bool force)
+    {
+        if (!force && Environment.TickCount64 - _displaysAt < 5000)
+            return;
+
+        _displaysAt = Environment.TickCount64;
+        List<(DisplayTarget Target, EdidOverride? Override)> displays;
+        try
+        {
+            displays = await Task.Run(() =>
+            {
+                var store = new RegistryEdidStore();
+                return DisplayTargets.Enumerate().Select(t => (t, t.IsExternal ? store.ReadOverride(t.InstanceId) : null)).ToList();
+            });
+        }
+        catch (Exception e) when (e is Win32Exception or IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            DisplaysExpander.Description = $"Could not list this PC's displays: {e.Message}";
+            return;
+        }
+
+        _displays = displays;
+        ShowDisplays();
+    }
+
+    /// <summary>Shows the displays last listed, rebuilding the cards only when something changed.</summary>
+    private void ShowDisplays()
+    {
+        var key = string.Join('\n', _displays.Select(d => $"{d.Target.InstanceId}|{d.Target.ModeText}|{d.Override?.Marker}|{d.Override is null}|{_displayBusy}"));
+        if (key == _displaysKey)
+            return;
+
+        _displaysKey = key;
+        DisplaysExpander.Items.Clear();
+        foreach (var (target, current) in _displays)
+            DisplaysExpander.Items.Add(DisplayCard(target, current));
+    }
+
+    private SettingsCard DisplayCard(DisplayTarget target, EdidOverride? current)
+    {
+        var state = !target.IsExternal ? "Quadrant does not change built-in or virtual displays" : current?.Description ?? "its own EDID";
+        var card = new SettingsCard { Header = target.MonitorName, Description = $"{target.Connector} · {target.ModeText} · {state}" };
+        if (!target.IsExternal)
+            return card;
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var set = new Button { Content = "Set mode...", IsEnabled = target.Active && !_displayBusy };
+        set.Click += (_, _) => _ = SetDisplayModeAsync(target, current);
+        buttons.Children.Add(set);
+        if (current is not null)
+        {
+            var restore = new Button { Content = "Restore", IsEnabled = !_displayBusy };
+            ToolTipService.SetToolTip(restore, "Run on its own EDID again");
+            restore.Click += (_, _) => _ = RestoreDisplayAsync(target);
+            buttons.Children.Add(restore);
+        }
+
+        card.Content = buttons;
+        return card;
+    }
+
+    private async Task SetDisplayModeAsync(DisplayTarget target, EdidOverride? current)
+    {
+        var managed = current?.IsManaged == true;
+        var start = current?.Marker is { } marker && DisplayMode.TryParse(marker, out var marked) ? marked : new DisplayMode(target.Width, target.Height, target.RefreshMilliHertz);
+        var width = Number("Width", start.Width, DisplayMode.MinWidth, DisplayMode.MaxWidth, 0);
+        var height = Number("Height", start.Height, DisplayMode.MinHeight, DisplayMode.MaxHeight, 0);
+        var refresh = Number("Refresh rate (Hz)", start.RefreshHz, DisplayMode.MinRefreshMilliHertz / 1000.0, DisplayMode.MaxRefreshMilliHertz / 1000.0, 3);
+        var name = new TextBox { Header = "Name", MaxLength = EdidBuilder.MaxNameLength, PlaceholderText = DisplayChange.DefaultName };
+        var readout = new TextBlock { Style = Resource<Style>("CardDescriptionStyle") };
+        var sizes = new Grid { ColumnSpacing = 12, ColumnDefinitions = { new ColumnDefinition(), new ColumnDefinition(), new ColumnDefinition() } };
+        Grid.SetColumn(height, 1);
+        Grid.SetColumn(refresh, 2);
+        sizes.Children.Add(width);
+        sizes.Children.Add(height);
+        sizes.Children.Add(refresh);
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = $"Set the mode of {target.MonitorName}",
+            Content = new StackPanel
+            {
+                Spacing = 12,
+                Children =
+                {
+                    Wrapped("Quadrant gives the display an EDID with just this mode, then restarts the GPU, so every screen on it goes dark for a few seconds."),
+                    Wrapped(managed
+                        ? "Quadrant manages this display, so the change is kept once the display runs the new mode."
+                        : $"Then you have {DisplayChangeOptions.DefaultConfirmTimeout.TotalSeconds:0} seconds to keep the new mode, or the display goes back to what it had. Keeping it lets Quadrant change this display for PCs that connect, so use it only for dummy plugs and display emulators."),
+                    sizes,
+                    name,
+                    readout,
+                },
+            },
+            PrimaryButtonText = "Apply",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+
+        DisplayMode Mode() => new(Whole(width.Value), Whole(height.Value), double.IsNaN(refresh.Value) ? 0 : (uint)Math.Round(refresh.Value * 1000));
+        void Update()
+        {
+            var mode = Mode();
+            var problem = mode.Problem();
+            readout.Text = problem ?? Describe(mode.Timing());
+            dialog.IsPrimaryButtonEnabled = problem is null;
+        }
+
+        width.ValueChanged += (_, _) => Update();
+        height.ValueChanged += (_, _) => Update();
+        refresh.ValueChanged += (_, _) => Update();
+        Update();
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            return;
+
+        var chosen = Mode();
+        await ChangeDisplayAsync(target, $"Changing {target.MonitorName} to {chosen}...", () => _host.SetDisplayAsync(target.InstanceId, chosen, name.Text.Trim(), ConfirmFromAnyThread(target.MonitorName, chosen)));
+    }
+
+    private async Task RestoreDisplayAsync(DisplayTarget target)
+    {
+        var content = Wrapped("Quadrant removes the EDID override and restarts the GPU, so every screen on it goes dark for a few seconds. The display then offers the modes it reports itself, and Quadrant no longer changes it for PCs that connect.");
+        if (!await ConfirmAsync($"Restore {target.MonitorName}'s own EDID?", content, "Restore", ContentDialogButton.Close))
+            return;
+
+        await ChangeDisplayAsync(target, $"Restoring {target.MonitorName}'s own EDID...", () => _host.ClearDisplayAsync(target.InstanceId));
+    }
+
+    /// <summary>Runs a display change with this window on another screen, then shows how it went.</summary>
+    private async Task ChangeDisplayAsync(DisplayTarget target, string busy, Func<Task<DisplayChangeResult?>> change)
+    {
+        MoveOff(target);
+        _displayBusy = true;
+        ShowDisplays();
+        Show(InfoBarSeverity.Informational, busy);
+        try
+        {
+            switch (await change())
+            {
+                case null:
+                    Message.IsOpen = false;
+                    break;
+                case var result:
+                    Show(result.Outcome switch
+                    {
+                        DisplayChangeOutcome.Kept => InfoBarSeverity.Success,
+                        DisplayChangeOutcome.Unchanged => InfoBarSeverity.Informational,
+                        DisplayChangeOutcome.Reverted => InfoBarSeverity.Warning,
+                        _ => InfoBarSeverity.Error,
+                    }, result.Message);
+                    break;
+            }
+        }
+        catch (Exception e) when (IsHostError(e))
+        {
+            Show(InfoBarSeverity.Error, $"Could not change {target.MonitorName}: {e.Message}");
+        }
+        finally
+        {
+            _displayBusy = false;
+            RefreshDisplays(force: true);
+        }
+    }
+
+    /// <summary>Moves this window onto another screen when it is on the one about to change, so the prompt to keep the change stays in sight.</summary>
+    private void MoveOff(DisplayTarget target)
+    {
+        var on = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).OuterBounds;
+        if (!target.Active || on.X != target.Left || on.Y != target.Top)
+            return;
+
+        var other = _displays.Select(d => d.Target).Where(t => t.Active && t.InstanceId != target.InstanceId).OrderByDescending(t => t.IsPrimary).FirstOrDefault();
+        if (other is not null)
+            AppWindow.Move(new Windows.Graphics.PointInt32(other.Left + 80, other.Top + 80));
+    }
+
+    /// <summary>Asks on the window's thread whether to keep a display's new mode, while the change waits on another.</summary>
+    private ConfirmChange ConfirmFromAnyThread(string label, DisplayMode mode) => token =>
+    {
+        var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = DispatcherQueue.TryEnqueue(async () =>
+        {
+            try
+            {
+                result.TrySetResult(await ConfirmKeepAsync(label, mode, token));
+            }
+            catch (Exception e)
+            {
+                result.TrySetException(e);
+            }
+        });
+        if (!queued)
+            result.TrySetResult(false);
+
+        return result.Task;
+    };
+
+    /// <summary>Counts down while asking; the dialog closes as a no when the change stops waiting.</summary>
+    private async Task<bool> ConfirmKeepAsync(string label, DisplayMode mode, CancellationToken token)
+    {
+        if (token.IsCancellationRequested)
+            return false;
+
+        var remaining = (int)DisplayChangeOptions.DefaultConfirmTimeout.TotalSeconds;
+        var text = Wrapped("");
+        void Count() => text.Text = $"{label} now runs {mode}. If you can see it working, keep it; otherwise it goes back in {remaining} s.";
+        Count();
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "Keep this display mode?",
+            Content = text,
+            PrimaryButtonText = "Keep",
+            CloseButtonText = "Go back",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(1);
+        timer.Tick += (_, _) =>
+        {
+            remaining = Math.Max(remaining - 1, 0);
+            Count();
+        };
+        using var stop = token.Register(() => DispatcherQueue.TryEnqueue(dialog.Hide));
+        timer.Start();
+        try
+        {
+            return await dialog.ShowAsync() == ContentDialogResult.Primary && !token.IsCancellationRequested;
+        }
+        finally
+        {
+            timer.Stop();
+        }
+    }
+
+    private static string Describe(DetailedTiming timing) =>
+        $"{timing.HorizontalTotal}x{timing.VerticalTotal} total (CVT-RB2), a {timing.PixelClockKHz / 1000.0:0.00} MHz pixel clock, " +
+        $"{timing.DataRateGbps(24):0.0} Gbps of the {DisplayMode.Hbr2Gbps:0.##} a four-lane HBR2 link carries.";
+
+    private static NumberBox Number(string header, double value, double minimum, double maximum, int fractionDigits) => new()
+    {
+        Header = header,
+        Value = value,
+        Minimum = minimum,
+        Maximum = maximum,
+        SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+        NumberFormatter = new DecimalFormatter
+        {
+            IntegerDigits = 1,
+            FractionDigits = 0,
+            NumberRounder = new IncrementNumberRounder { Increment = Math.Pow(10, -fractionDigits), RoundingAlgorithm = RoundingAlgorithm.RoundHalfUp },
+        },
+    };
+
+    private static int Whole(double value) => double.IsNaN(value) ? 0 : (int)Math.Round(value);
 
     private void ShowHostDetails(HostStatus status)
     {
@@ -593,8 +894,12 @@ public sealed partial class MainWindow : Window
     {
         var boxes = new List<(CheckBox Box, MonitorInfo Monitor)>();
         var list = new StackPanel { Spacing = 4 };
+
+        // Host monitors that took this PC's monitors' modes are the ones to stream.
+        var matched = session.Matches.Where(m => m.MonitorId is not null).ToDictionary(m => m.MonitorId!, m => m.Display.Name);
         foreach (var monitor in session.Monitors)
         {
+            var mode = matched.TryGetValue(monitor.Id, out var mine) ? $"{monitor.Mode} · matches your {mine}" : monitor.Mode;
             var box = new CheckBox
             {
                 Content = new StackPanel
@@ -602,14 +907,17 @@ public sealed partial class MainWindow : Window
                     Children =
                     {
                         new TextBlock { Text = monitor.DisplayName + (monitor.IsPrimary ? " (primary)" : "") },
-                        new TextBlock { Text = monitor.Mode, Style = Resource<Style>("CaptionTextBlockStyle"), Foreground = Resource<Brush>("TextFillColorSecondaryBrush") },
+                        new TextBlock { Text = mode, Style = Resource<Style>("CaptionTextBlockStyle"), Foreground = Resource<Brush>("TextFillColorSecondaryBrush") },
                     },
                 },
-                IsChecked = true,
+                IsChecked = matched.Count == 0 || matched.ContainsKey(monitor.Id),
             };
             boxes.Add((box, monitor));
             list.Children.Add(box);
         }
+
+        foreach (var reason in session.Matches.Where(m => m.MonitorId is null).Select(m => m.Reason).Distinct())
+            list.Children.Add(new TextBlock { Text = reason, Style = Resource<Style>("CardDescriptionStyle") });
 
         var dialog = new ContentDialog
         {
@@ -657,6 +965,7 @@ public sealed partial class MainWindow : Window
         ClientName = _settings.ClientName,
         MaxMbps = _settings.MaxMbps,
         FecPercent = _settings.FecPercent,
+        MatchDisplays = _settings.MatchMonitors,
     };
 
     private void SaveSettings()

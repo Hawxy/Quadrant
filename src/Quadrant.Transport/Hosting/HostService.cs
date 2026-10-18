@@ -13,7 +13,28 @@ namespace Quadrant.Transport.Hosting;
 /// <param name="Agent">The running agent's status, once it has reported in.</param>
 /// <param name="Failure">Why the agent last exited without being asked to.</param>
 /// <param name="FailedAt">When it did.</param>
-public sealed record ServiceStatus(bool Hosting, HostStatus? Agent, string? Failure, DateTimeOffset? FailedAt);
+/// <param name="Display">The latest display change the app asked for.</param>
+public sealed record ServiceStatus(bool Hosting, HostStatus? Agent, string? Failure, DateTimeOffset? FailedAt, DisplayTrial? Display = null, HostPreferences? Preferences = null);
+
+public enum DisplayTrialState
+{
+    /// <summary>Writing the override and restarting the display.</summary>
+    Applying,
+
+    /// <summary>The display runs the new mode; the change is kept only if the app confirms it in time.</summary>
+    AwaitingConfirmation,
+
+    Kept,
+
+    /// <summary>Tried and put back, because the display did not come back at the mode or no one confirmed it.</summary>
+    Reverted,
+
+    /// <summary>Nothing was written; the message says why.</summary>
+    Refused,
+}
+
+/// <summary>A display change the service makes for the app. Each request gets a new <paramref name="Id"/>.</summary>
+public sealed record DisplayTrial(int Id, string InstanceId, DisplayTrialState State, string? Message);
 
 /// <summary>What the service does for the app at the console, called on the pipe's thread.</summary>
 public interface IHostServiceHandler
@@ -24,6 +45,19 @@ public interface IHostServiceHandler
     void AllowPairing();
 
     void SetHosting(bool hosting);
+
+    void SetPreferences(HostPreferences preferences);
+
+    /// <summary>Starts a display change, which <see cref="ServiceStatus.Display"/> then follows. The service builds the EDID itself.</summary>
+    /// <exception cref="HostServiceException">Another change is still running.</exception>
+    void SetDisplay(string instanceId, int width, int height, uint refreshMilliHertz, string? name);
+
+    /// <summary>Keeps the change awaiting confirmation, when <paramref name="trialId"/> is the one awaiting it.</summary>
+    void ConfirmDisplay(int trialId);
+
+    /// <summary>Starts removing a display's override.</summary>
+    /// <exception cref="HostServiceException">Another change is still running.</exception>
+    void ClearDisplay(string instanceId);
 }
 
 /// <summary>The service could not be reached, or refused the request.</summary>
@@ -75,6 +109,18 @@ public static class HostService
 
     public static Task<ServiceStatus> SetHostingAsync(int serviceProcessId, bool hosting) =>
         SendAsync(new ServiceRequest(ServiceCommand.SetHosting, hosting), serviceProcessId, PipeName, default);
+
+    public static Task<ServiceStatus> SetPreferencesAsync(int serviceProcessId, HostPreferences preferences) =>
+        SendAsync(new ServiceRequest(ServiceCommand.SetPreferences, Preferences: preferences), serviceProcessId, PipeName, default);
+
+    public static Task<ServiceStatus> SetDisplayAsync(int serviceProcessId, string instanceId, int width, int height, uint refreshMilliHertz, string? name) =>
+        SendAsync(new ServiceRequest(ServiceCommand.SetDisplay, Display: instanceId, Width: width, Height: height, RefreshMilliHertz: refreshMilliHertz, Name: name), serviceProcessId, PipeName, default);
+
+    public static Task<ServiceStatus> ConfirmDisplayAsync(int serviceProcessId, int trialId) =>
+        SendAsync(new ServiceRequest(ServiceCommand.ConfirmDisplay, TrialId: trialId), serviceProcessId, PipeName, default);
+
+    public static Task<ServiceStatus> ClearDisplayAsync(int serviceProcessId, string instanceId) =>
+        SendAsync(new ServiceRequest(ServiceCommand.ClearDisplay, Display: instanceId), serviceProcessId, PipeName, default);
 
     /// <summary>
     /// Sends one request and returns the status after it. The pipe must belong to <paramref name="serviceProcessId"/>,
@@ -185,17 +231,36 @@ public sealed class HostServicePipe : IAsyncDisposable
         }
         else
         {
-            switch (request.Command)
+            try
             {
-                case ServiceCommand.AllowPairing:
-                    handler.AllowPairing();
-                    break;
-                case ServiceCommand.SetHosting:
-                    handler.SetHosting(request.Hosting);
-                    break;
-            }
+                switch (request.Command)
+                {
+                    case ServiceCommand.AllowPairing:
+                        handler.AllowPairing();
+                        break;
+                    case ServiceCommand.SetHosting:
+                        handler.SetHosting(request.Hosting);
+                        break;
+                    case ServiceCommand.SetPreferences when request.Preferences is { } preferences:
+                        handler.SetPreferences(preferences);
+                        break;
+                    case ServiceCommand.SetDisplay when request.Display is { } display:
+                        handler.SetDisplay(display, request.Width, request.Height, request.RefreshMilliHertz, request.Name);
+                        break;
+                    case ServiceCommand.ConfirmDisplay:
+                        handler.ConfirmDisplay(request.TrialId);
+                        break;
+                    case ServiceCommand.ClearDisplay when request.Display is { } display:
+                        handler.ClearDisplay(display);
+                        break;
+                }
 
-            reply = new ServiceReply(handler.Status(), null);
+                reply = new ServiceReply(handler.Status(), null);
+            }
+            catch (HostServiceException e)
+            {
+                reply = new ServiceReply(null, e.Message);
+            }
         }
 
         await WriteAsync(pipe, reply, HostServiceJson.Default.ServiceReply, token).ConfigureAwait(false);
@@ -235,9 +300,23 @@ internal enum ServiceCommand
     Status,
     AllowPairing,
     SetHosting,
+    SetPreferences,
+    SetDisplay,
+    ConfirmDisplay,
+    ClearDisplay,
 }
 
-internal sealed record ServiceRequest(ServiceCommand Command, bool Hosting = false);
+/// <param name="Display">The monitor's device instance id, for the display commands.</param>
+internal sealed record ServiceRequest(
+    ServiceCommand Command,
+    bool Hosting = false,
+    HostPreferences? Preferences = null,
+    string? Display = null,
+    int Width = 0,
+    int Height = 0,
+    uint RefreshMilliHertz = 0,
+    string? Name = null,
+    int TrialId = 0);
 
 /// <summary>The status after the request, or why it was refused.</summary>
 internal sealed record ServiceReply(ServiceStatus? Status, string? Error);

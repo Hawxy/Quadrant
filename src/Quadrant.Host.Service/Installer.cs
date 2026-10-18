@@ -162,16 +162,14 @@ internal static class Installer
     {
         var start = new ProcessStartInfo("netsh.exe", ["advfirewall", "firewall", .. args])
         {
-            UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        using var process = Process.Start(start)!;
-        var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
-        process.WaitForExit();
-        log.WriteLine(output.Trim());
-        if (process.ExitCode != 0 && args[0] != "delete")
-            throw new InvalidOperationException($"netsh failed: {output.Trim()}");
+        var run = Process.RunAndCaptureText(start);
+        var output = (run.StandardOutput + run.StandardError).Trim();
+        log.WriteLine(output);
+        if (run.ExitStatus.ExitCode != 0 && args[0] != "delete")
+            throw new InvalidOperationException($"netsh failed: {output}");
     }
 }

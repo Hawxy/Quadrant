@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Quadrant.Codec\Quadrant.Codec.csproj" />
+    <ProjectReference Include="..\Quadrant.Display\Quadrant.Display.csproj" />
     <ProjectReference Include="..\Quadrant.Input\Quadrant.Input.csproj" />
     <ProjectReference Include="..\Quadrant.Transport\Quadrant.Transport.csproj" />
     <PackageReference Include="Microsoft.Windows.CsWin32" PrivateAssets="all" />

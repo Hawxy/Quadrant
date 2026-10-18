@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Security.Cryptography.X509Certificates;
 using Quadrant.Client.Views;
+using Quadrant.Display;
 using Quadrant.Gpu;
 using Quadrant.Protocol;
 using Quadrant.Transport.Control;
@@ -28,6 +29,9 @@ public sealed class RemoteSessionOptions
 
     /// <summary>Opens a window per stream and sends the keyboard and mouse; false only receives.</summary>
     public bool ShowWindows { get; set; } = true;
+
+    /// <summary>On connecting, asks the host to give its managed displays (dummy plugs) this PC's monitors' modes and arrangement.</summary>
+    public bool MatchDisplays { get; set; }
 
     /// <summary>Fraction of incoming datagrams to discard on purpose, to test loss handling.</summary>
     public double DropRate { get; set; }
@@ -57,6 +61,9 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     private static readonly TimeSpan AttemptTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(1);
 
+    // Matching can restart the host's GPU and wait for its displays to come back.
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(60);
+
     private readonly RemoteSessionOptions _options;
     private readonly Identity _identity;
     private readonly Lock _lock = new();
@@ -79,13 +86,14 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     private double _maxMbps;
     private long _lastPong;
 
-    private RemoteSession(ClientConnection connection, RemoteSessionOptions options, Identity identity, IReadOnlyList<MonitorInfo> monitors)
+    private RemoteSession(ClientConnection connection, RemoteSessionOptions options, Identity identity, IReadOnlyList<MonitorInfo> monitors, IReadOnlyList<ScreenMatchInfo> matches)
     {
         _connection = connection;
         _options = options;
         _identity = identity;
         _maxMbps = options.MaxMbps;
         _monitors = monitors;
+        Matches = matches;
         Paired = connection.Paired;
     }
 
@@ -97,6 +105,9 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     public bool Paired { get; }
 
     public IPEndPoint RemoteEndPoint => Connection.RemoteEndPoint;
+
+    /// <summary>What the host did with this PC's monitors when <see cref="RemoteSessionOptions.MatchDisplays"/> asked it; empty otherwise.</summary>
+    public IReadOnlyList<ScreenMatchInfo> Matches { get; }
 
     /// <summary>The host's monitors, as it listed them last.</summary>
     public IReadOnlyList<MonitorInfo> Monitors => Volatile.Read(ref _monitors);
@@ -134,7 +145,19 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         try
         {
             var (connection, monitors) = await OpenAsync(host, identity, options, askPin, cancellationToken).ConfigureAwait(false);
-            return new RemoteSession(connection, options, identity, monitors);
+            IReadOnlyList<ScreenMatchInfo> matches = [];
+            try
+            {
+                if (options.MatchDisplays)
+                    (monitors, matches) = await MatchAsync(connection, monitors, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+
+            return new RemoteSession(connection, options, identity, monitors, matches);
         }
         catch
         {
@@ -157,6 +180,38 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         {
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Sends this PC's monitors as its desktop shows them, and waits while the host gives its managed displays their
+    /// modes. Only on the first connection: a reconnect finds the host's displays as matched.
+    /// </summary>
+    private static async Task<(IReadOnlyList<MonitorInfo> Monitors, IReadOnlyList<ScreenMatchInfo> Matches)> MatchAsync(
+        ClientConnection connection, IReadOnlyList<MonitorInfo> monitors, CancellationToken cancellationToken)
+    {
+        var displays = DisplayTargets.Enumerate(activeOnly: true)
+            .Select(t => new ClientDisplay(t.MonitorName, (uint)t.Width, (uint)t.Height, t.RefreshMilliHertz, t.Left, t.Top, t.IsPrimary))
+            .ToList();
+        if (displays.Count == 0)
+            return (monitors, []);
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(MatchTimeout);
+        await connection.Control.SendAsync(new MatchDisplays(displays), timeout.Token).ConfigureAwait(false);
+        while (true)
+        {
+            switch (await connection.Control.ReceiveAsync(timeout.Token).ConfigureAwait(false))
+            {
+                case MonitorList list:
+                    monitors = list.Monitors;
+                    break;
+                case DisplaysMatched matched:
+                    return (monitors, [.. matched.Matches.Where(m => m.ClientIndex < displays.Count).Select(m =>
+                        new ScreenMatchInfo(displays[m.ClientIndex], m.MonitorId.Length > 0 ? m.MonitorId : null, m.Reason.Length > 0 ? m.Reason : null))]);
+                case ErrorMessage error:
+                    throw new ControlProtocolException(error.Message);
+            }
         }
     }
 
@@ -621,6 +676,9 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
 
         _keyboard?.Dispose();
         _media?.Dispose();
+
+        // Tells the host the session is over, so it puts its screens back now rather than waiting for a reconnect.
+        await Connection.Control.SendErrorAsync(_endReason ?? "Disconnected.").ConfigureAwait(false);
         await Connection.DisposeAsync().ConfigureAwait(false);
         _cursors.Dispose();
         _adapter?.Dispose();
@@ -638,3 +696,6 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         }
     }
 }
+
+/// <summary>Which host monitor mirrors one of this PC's monitors, or why none does.</summary>
+public sealed record ScreenMatchInfo(ClientDisplay Display, string? MonitorId, string? Reason);

@@ -23,6 +23,8 @@ public enum ControlType : ushort
     Notice = 31,
     CursorShape = 40,
     CursorState = 41,
+    MatchDisplays = 50,
+    DisplaysMatched = 51,
 }
 
 /// <summary>
@@ -31,7 +33,7 @@ public enum ControlType : ushort
 /// </summary>
 public abstract record ControlMessage
 {
-    public const ushort ProtocolVersion = 3;
+    public const ushort ProtocolVersion = 4;
 
     /// <summary>Upper bound on one message, so a peer cannot make the other side buffer without limit.</summary>
     public const int MaxLength = 64 * 1024;
@@ -75,6 +77,8 @@ public abstract record ControlMessage
             ControlType.CursorShape => new CursorShape(
                 reader.ReadUInt32(), reader.ReadUInt16(), reader.ReadUInt16(), reader.ReadUInt16(), reader.ReadUInt16(), reader.ReadBytes(), reader.ReadBytes()),
             ControlType.CursorState => new CursorState(reader.ReadUInt32(), reader.ReadBool()),
+            ControlType.MatchDisplays => MatchDisplays.ReadFields(ref reader),
+            ControlType.DisplaysMatched => DisplaysMatched.ReadFields(ref reader),
             _ => throw new InvalidDataException($"Unknown control message type {(ushort)type}."),
         };
     }
@@ -205,6 +209,79 @@ public sealed record StartStreams(IReadOnlyList<string> MonitorIds, uint MaxBitr
             ids[i] = reader.ReadString();
 
         return new StartStreams(ids, reader.ReadUInt32(), reader.ReadByte(), reader.ReadUInt16());
+    }
+}
+
+/// <summary>One of the client's monitors, as its desktop shows it: a portrait monitor is taller than wide.</summary>
+/// <param name="Left">Position in the client's desktop coordinates, so the host can arrange its displays the same way.</param>
+public sealed record ClientDisplay(string Name, uint Width, uint Height, uint RefreshMilliHertz, int Left, int Top, bool IsPrimary);
+
+/// <summary>
+/// Client to host, after the first <see cref="MonitorList"/> and before <see cref="StartStreams"/>: give the host's
+/// managed displays (dummy plugs) these monitors' modes and arrangement. The host answers with a new
+/// <see cref="MonitorList"/>, then <see cref="DisplaysMatched"/>.
+/// </summary>
+public sealed record MatchDisplays(IReadOnlyList<ClientDisplay> Displays) : ControlMessage
+{
+    public override ControlType Type => ControlType.MatchDisplays;
+
+    protected override void WriteFields(ControlWriter writer)
+    {
+        writer.WriteByte(checked((byte)Displays.Count));
+        foreach (var display in Displays)
+        {
+            writer.WriteString(display.Name);
+            writer.WriteUInt32(display.Width);
+            writer.WriteUInt32(display.Height);
+            writer.WriteUInt32(display.RefreshMilliHertz);
+            writer.WriteUInt32(unchecked((uint)display.Left));
+            writer.WriteUInt32(unchecked((uint)display.Top));
+            writer.WriteBool(display.IsPrimary);
+        }
+    }
+
+    internal static MatchDisplays ReadFields(ref ControlReader reader)
+    {
+        var displays = new ClientDisplay[reader.ReadByte()];
+        for (var i = 0; i < displays.Length; i++)
+        {
+            displays[i] = new ClientDisplay(
+                reader.ReadString(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), unchecked((int)reader.ReadUInt32()), unchecked((int)reader.ReadUInt32()), reader.ReadBool());
+        }
+
+        return new MatchDisplays(displays);
+    }
+}
+
+/// <summary>Which host monitor now mirrors a client monitor.</summary>
+/// <param name="ClientIndex">The client monitor's place in <see cref="MatchDisplays.Displays"/>.</param>
+/// <param name="MonitorId">The host monitor, as the latest <see cref="MonitorList"/> names it; empty when there is none.</param>
+/// <param name="Reason">Why there is none, or empty.</param>
+public sealed record DisplayMatch(byte ClientIndex, string MonitorId, string Reason);
+
+/// <summary>Host to client: the outcome of <see cref="MatchDisplays"/>.</summary>
+public sealed record DisplaysMatched(IReadOnlyList<DisplayMatch> Matches) : ControlMessage
+{
+    public override ControlType Type => ControlType.DisplaysMatched;
+
+    protected override void WriteFields(ControlWriter writer)
+    {
+        writer.WriteByte(checked((byte)Matches.Count));
+        foreach (var match in Matches)
+        {
+            writer.WriteByte(match.ClientIndex);
+            writer.WriteString(match.MonitorId);
+            writer.WriteString(match.Reason);
+        }
+    }
+
+    internal static DisplaysMatched ReadFields(ref ControlReader reader)
+    {
+        var matches = new DisplayMatch[reader.ReadByte()];
+        for (var i = 0; i < matches.Length; i++)
+            matches[i] = new DisplayMatch(reader.ReadByte(), reader.ReadString(), reader.ReadString());
+
+        return new DisplaysMatched(matches);
     }
 }
 

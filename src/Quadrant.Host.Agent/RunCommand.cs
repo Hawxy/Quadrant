@@ -1,13 +1,18 @@
 using System.Diagnostics;
 using System.Globalization;
+using Quadrant.Transport.Hosting;
+using Quadrant.Transport.Security;
 
 namespace Quadrant.Host.Agent;
 
-/// <summary>Streams the selected monitors locally until Ctrl+C or the time limit, printing one line per stream per second.</summary>
+/// <summary>
+/// Streams the selected monitors locally until Ctrl+C or the time limit, printing one line per stream per second.
+/// <c>--take-over on</c> turns the other screens off meanwhile, as a session does, to test that without a client.
+/// </summary>
 internal static class RunCommand
 {
     private const string Usage =
-        "Options: --monitors all|<adapter>:<output>,...|DISPLAYn,... --mbps N (per stream) --fps N --pipeline N --tiles CxR --out DIR --seconds N " +
+        "Options: --monitors all|<adapter>:<output>,...|DISPLAYn,... --mbps N (per stream) --fps N --pipeline N --tiles CxR --out DIR --seconds N --take-over on|off " +
         AgentLifetime.Usage;
 
     private sealed class Options
@@ -16,6 +21,7 @@ internal static class RunCommand
         public double Mbps = 30;
         public string? OutputDirectory;
         public double Seconds;
+        public bool TakeOver;
         public EncoderOptions Encoder = new();
     }
 
@@ -38,20 +44,30 @@ internal static class RunCommand
 
         lifetime.Start();
         using var catalog = new MonitorCatalog();
+        using var screens = options.TakeOver ? new SessionScreens(LocalHost.TakeoverFilePath(SecureDirectory.Prepare(ServeOptions.DefaultDataDirectory))) : null;
         var streams = new List<Stream>();
         try
         {
-            foreach (var monitor in catalog.Monitors())
-            {
-                if (monitor.Matches(options.Monitors))
-                    streams.Add(new Stream(monitor));
-            }
-
-            if (streams.Count == 0)
+            var selected = catalog.Monitors().FindAll(m => m.Matches(options.Monitors));
+            if (selected.Count == 0)
             {
                 Console.Error.WriteLine($"No monitor matches '{options.Monitors}'. Run 'list' to see them.");
                 return 1;
             }
+
+            if (screens is not null)
+            {
+                if (screens.RecoverLeftover() is { } recovered)
+                    Console.WriteLine(recovered);
+
+                var names = selected.ConvertAll(m => m.Output.Name);
+                Console.WriteLine(screens.Show("run", names, names[0], positions: null, turnOffOthers: true) ?? "Turned off the other screens until this run ends.");
+                var now = catalog.Monitors();
+                selected = [.. selected.Select(m => now.Find(m.IsSame)).OfType<AgentMonitor>()];
+            }
+
+            foreach (var monitor in selected)
+                streams.Add(new Stream(monitor));
 
             foreach (var stream in streams)
                 Start(stream, options, catalog);
@@ -166,6 +182,7 @@ internal static class RunCommand
                 case "--mbps": parsed.Mbps = double.Parse(value, inv); return true;
                 case "--out": parsed.OutputDirectory = value; return true;
                 case "--seconds": parsed.Seconds = double.Parse(value, inv); return true;
+                case "--take-over" when value is "on" or "off": parsed.TakeOver = value == "on"; return true;
                 default: return false;
             }
         });

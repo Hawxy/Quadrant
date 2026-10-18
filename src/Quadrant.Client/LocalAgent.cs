@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.ComponentModel;
 using Microsoft.Win32.SafeHandles;
+using Quadrant.Display;
 using Quadrant.Transport.Hosting;
 using Quadrant.Transport.Security;
 
@@ -9,7 +11,9 @@ namespace Quadrant.Client;
 /// The host agent this app starts, as the shell sees and steers it. The agent runs in its own process and reports
 /// through its status file; it is stopped or asked to pair through named events. It lives only as long as the shell:
 /// the shell stops it on closing, and Windows ends it with the shell's process in any other case, since it is started
-/// with <see cref="ProcessStartInfo.KillOnParentExit"/>. Whether it runs is remembered in the settings.
+/// with <see cref="ProcessStartInfo.KillOnParentExit"/>. Whether it runs is remembered in the settings. Display
+/// changes run the service exe's <c>display</c> command as an administrator, through a UAC prompt. When an agent the
+/// shell started dies, the shell turns back on the screens that agent's session turned off.
 /// </summary>
 internal sealed class LocalAgent(ClientSettings settings) : IHostControl
 {
@@ -18,6 +22,7 @@ internal sealed class LocalAgent(ClientSettings settings) : IHostControl
     private SafeProcessHandle? _owned;
     private bool _reported;
     private HostStatus? _status;
+    private HostPreferences? _preferences;
 
     /// <summary>The Host folder next to the app, which holds the agent and the service.</summary>
     public static string HostDirectory => Path.Combine(AppContext.BaseDirectory, "Host");
@@ -44,7 +49,8 @@ internal sealed class LocalAgent(ClientSettings settings) : IHostControl
 
         var (state, status) = Check();
         _status = status;
-        return Task.FromResult(new HostView(state, status, failure));
+        _preferences ??= LocalHost.ReadPreferences(LocalHost.UserDataDirectory);
+        return Task.FromResult(new HostView(state, status, failure, Preferences: _preferences));
     }
 
     public async Task SetHostingAsync(bool hosting)
@@ -75,6 +81,40 @@ internal sealed class LocalAgent(ClientSettings settings) : IHostControl
             Signal(LocalHost.PairEventName(status.ProcessId));
 
         return Task.CompletedTask;
+    }
+
+    public Task SetPreferencesAsync(HostPreferences preferences)
+    {
+        LocalHost.WritePreferences(LocalHost.UserDataDirectory, preferences);
+        _preferences = preferences;
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Runs <c>display set</c> elevated. It signals the ready event once the display runs the mode, and keeps the
+    /// change only if the shell signals the keep event before its own countdown ends, so a shell that hangs still reverts.
+    /// </summary>
+    public async Task<DisplayChangeResult?> SetDisplayAsync(string instanceId, DisplayMode mode, string? name, ConfirmChange confirm)
+    {
+        using var events = new DisplayConfirmEvents("Local");
+        var args = DisplayCommandLine.Set(instanceId, mode, name);
+        events.AddTo(args);
+        return await RunDisplayCommandAsync(args, (events.Ready, async () =>
+        {
+            if (await DisplayChange.AskAsync(confirm, DisplayChangeOptions.DefaultConfirmTimeout))
+                events.Keep.Set();
+        }));
+    }
+
+    public Task<DisplayChangeResult?> ClearDisplayAsync(string instanceId) => RunDisplayCommandAsync(DisplayCommandLine.Clear(instanceId), null);
+
+    /// <summary>Runs a <c>display</c> command elevated, following it as <see cref="DisplayCommandResult.FollowAsync"/> does.</summary>
+    private static async Task<DisplayChangeResult?> RunDisplayCommandAsync(List<string> args, (WaitHandle Ready, Func<Task> OnReady)? whenReady)
+    {
+        var resultFile = Path.Combine(Path.GetTempPath(), $"quadrant-display-{Guid.NewGuid():N}.txt");
+        args.AddRange((string[])["--result", resultFile]);
+        using var process = ServiceHost.StartElevated(args);
+        return process is null ? null : await DisplayCommandResult.FollowAsync(process, resultFile, Timeout.InfiniteTimeSpan, whenReady);
     }
 
     /// <summary>Stops the agent this shell started: asks first so it can clean up, then ends it. An agent started elsewhere goes on.</summary>
@@ -149,25 +189,45 @@ internal sealed class LocalAgent(ClientSettings settings) : IHostControl
             return;
         }
 
-        var handle = status.ProcessId == _owned?.ProcessId ? _owned : SafeProcessHandle.TryOpen(status.ProcessId, out var opened) ? opened : null;
-        _owned = null;
-        _reported = false;
-        if (handle is null)
-            return;
-
-        using (handle)
+        var owned = status.ProcessId == _owned?.ProcessId;
+        var handle = owned ? _owned : SafeProcessHandle.TryOpen(status.ProcessId, out var opened) ? opened : null;
+        if (handle is not null)
         {
             Signal(LocalHost.StopEventName(status.ProcessId));
             using var timeout = new CancellationTokenSource(StopTimeout);
             await handle.WaitForExitOrKillOnCancellationAsync(timeout.Token);
+            if (!owned)
+            {
+                handle.Dispose();
+                RestoreScreens();
+            }
+        }
+
+        Release();
+    }
+
+    /// <summary>Turns back on the screens a session of the dead agent turned off, as the agent itself does when it exits cleanly.</summary>
+    private static void RestoreScreens()
+    {
+        try
+        {
+            DisplayTakeover.RecoverLeftover(LocalHost.TakeoverFilePath(LocalHost.UserDataDirectory));
+        }
+        catch (Exception e) when (e is Win32Exception or IOException or UnauthorizedAccessException)
+        {
         }
     }
 
+    /// <summary>Forgets the agent this shell started, which has exited, and turns back on the screens its session turned off.</summary>
     private void Release()
     {
-        _owned?.Dispose();
-        _owned = null;
         _reported = false;
+        if (_owned is null)
+            return;
+
+        _owned.Dispose();
+        _owned = null;
+        RestoreScreens();
     }
 
     private static void Signal(string name)

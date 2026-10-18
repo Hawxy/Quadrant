@@ -32,6 +32,8 @@ public class ProtocolTests
             new ErrorMessage("nope"),
             new CursorShape(5, 3, 4, 32, 32, new byte[CursorShape.MaskStride(32) * 32], new byte[32 * 32 * 4]),
             new CursorState(5, Visible: false),
+            new MatchDisplays([new ClientDisplay("Ultrawide", 3440, 1440, 280_000, 0, 0, true), new ClientDisplay("Portrait", 1440, 2560, 143_910, 3440, -555, false)]),
+            new DisplaysMatched([new DisplayMatch(0, "0:1", ""), new DisplayMatch(1, "", "No more displays")]),
         ];
 
         var writer = new ControlWriter();
@@ -52,6 +54,8 @@ public class ProtocolTests
 
         var list = (MonitorList)ControlMessage.Read(Serialize(messages[5]));
         await Assert.That(list.Monitors[1]).IsEqualTo(((MonitorList)messages[5]).Monitors[1]);
+        var match = (MatchDisplays)ControlMessage.Read(Serialize(messages[^2]));
+        await Assert.That(match.Displays[1]).IsEqualTo(((MatchDisplays)messages[^2]).Displays[1]);
     }
 
     [Test]

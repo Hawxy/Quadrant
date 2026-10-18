@@ -26,6 +26,9 @@ internal sealed class ClientSettings
 
     public byte FecPercent { get; set; } = Defaults.FecPercent;
 
+    /// <summary>Hosts with dummy plugs that Quadrant manages give them this PC's monitors' modes before streaming.</summary>
+    public bool MatchMonitors { get; set; } = true;
+
     public List<RecentHost> Hosts { get; set; } = [];
 
     /// <summary>This PC hosts: the shell starts the agent whenever it opens and finds the agent stopped.</summary>
