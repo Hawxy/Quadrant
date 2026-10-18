@@ -56,6 +56,11 @@
                 <!-- Shown over every page -->
                 <StackPanel MaxWidth="1040" Padding="36,0,36,0">
                     <InfoBar x:Name="Message" Margin="0,16,0,0" IsOpen="False" />
+                    <InfoBar x:Name="UpdateBar" Margin="0,16,0,0" IsOpen="False" Title="Update available" CloseButtonClick="OnUpdateBarClosed">
+                        <InfoBar.ActionButton>
+                            <Button x:Name="UpdateBarButton" Content="Update and restart" Click="OnInstallUpdateClick" />
+                        </InfoBar.ActionButton>
+                    </InfoBar>
 
                     <Border x:Name="PairingBanner" Margin="0,16,0,0" Padding="20" CornerRadius="8" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="Collapsed">
                         <Grid ColumnSpacing="20">
@@ -315,6 +320,14 @@
                                 </toolkit:SettingsCard>
                             </toolkit:SettingsExpander.Items>
                         </toolkit:SettingsExpander>
+
+                        <TextBlock Style="{StaticResource SectionHeaderStyle}" Text="About" />
+                        <toolkit:SettingsCard x:Name="UpdateCard" HeaderIcon="{ui:FontIcon Glyph=&#xE895;}">
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <Button x:Name="CheckUpdatesButton" Click="OnCheckUpdatesClick" Content="Check for updates" />
+                                <Button x:Name="InstallUpdateButton" Click="OnInstallUpdateClick" Content="Update and restart" Style="{ThemeResource AccentButtonStyle}" Visibility="Collapsed" />
+                            </StackPanel>
+                        </toolkit:SettingsCard>
                     </StackPanel>
                 </ScrollViewer>
             </Grid>

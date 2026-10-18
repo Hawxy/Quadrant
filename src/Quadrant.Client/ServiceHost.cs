@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using Microsoft.Win32.SafeHandles;
+using Quadrant.Client.Updates;
 using Quadrant.Display;
 using Quadrant.Interop;
 using Quadrant.Transport.Hosting;
@@ -18,6 +19,7 @@ internal sealed class ServiceHost : IHostControl
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan DisplayTimeout = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan DisplayPoll = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan UninstallTimeout = TimeSpan.FromSeconds(25);
 
     // ERROR_CANCELLED: the user declined the UAC prompt.
     private const int Cancelled = 1223;
@@ -138,24 +140,45 @@ internal sealed class ServiceHost : IHostControl
 
     public static Task<int?> UninstallAsync() => RunElevatedAsync(["uninstall"]);
 
-    /// <summary>
-    /// True when the installed service or agent differs from the one in the app's Host folder, as after an update
-    /// of the app or a rebuild. The install copies each file with its time, so sizes and times tell.
-    /// </summary>
+    /// <summary>True when the installed service or agent differs from the one in the app's Host folder, as after an update of the app or a rebuild.</summary>
     public static bool NeedsUpdate()
     {
         try
         {
-            return HostService.InstalledFiles(LocalAgent.HostDirectory).Any(file =>
-            {
-                var bundled = new FileInfo(Path.Combine(LocalAgent.HostDirectory, file));
-                var installed = new FileInfo(Path.Combine(HostService.InstallDirectory, file));
-                return !installed.Exists || installed.Length != bundled.Length || installed.LastWriteTimeUtc != bundled.LastWriteTimeUtc;
-            });
+            return ServiceFiles.Differ(LocalAgent.HostDirectory, HostService.InstallDirectory);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes the service before the app is uninstalled, through a UAC prompt. The service exe runs from a copy in
+    /// the temporary folder, since the uninstall deletes the Host folder, and a published Host's exe is NativeAOT, so
+    /// it needs no other file. Velopack ends this hook after 30 s, so it waits only so long; a declined prompt leaves
+    /// the service installed.
+    /// </summary>
+    public static void RemoveBeforeUninstall()
+    {
+        if (!IsInstalled())
+            return;
+
+        var directory = Directory.CreateTempSubdirectory("quadrant-uninstall-").FullName;
+        var copy = Path.Combine(directory, HostService.ExecutableName);
+        File.Copy(Path.Combine(LocalAgent.HostDirectory, HostService.ExecutableName), copy);
+        using (var process = StartElevated(copy, (string[])["uninstall"]))
+        {
+            if (process is not null && !process.TryWaitForExit(UninstallTimeout, out _))
+                return;
+        }
+
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
         }
     }
 
@@ -202,14 +225,16 @@ internal sealed class ServiceHost : IHostControl
     }
 
     /// <summary>Starts the service exe in the app's Host folder as an administrator; null when the user declined the UAC prompt.</summary>
-    internal static SafeProcessHandle? StartElevated(IEnumerable<string> args)
+    internal static SafeProcessHandle? StartElevated(IEnumerable<string> args) => StartElevated(Path.Combine(LocalAgent.HostDirectory, HostService.ExecutableName), args);
+
+    private static SafeProcessHandle? StartElevated(string path, IEnumerable<string> args)
     {
-        var start = new ProcessStartInfo(Path.Combine(LocalAgent.HostDirectory, HostService.ExecutableName))
+        var start = new ProcessStartInfo(path)
         {
             UseShellExecute = true,
             Verb = "runas",
             WindowStyle = ProcessWindowStyle.Hidden,
-            WorkingDirectory = LocalAgent.HostDirectory,
+            WorkingDirectory = Path.GetDirectoryName(path)!,
         };
         foreach (var arg in args)
             start.ArgumentList.Add(arg);

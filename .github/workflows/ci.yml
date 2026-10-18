@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Build (warnings as errors)
+        run: dotnet build Quadrant.slnx -c Release
+
+      # Tests that need a GPU, a monitor or the AV1 Video Extension skip themselves on the runner.
+      - name: Test
+        run: dotnet test --solution Quadrant.slnx -c Release --no-build
+
+  # Catches packaging and NativeAOT regressions (trim warnings, a missing Host file) before a release tag hits them.
+  # Skipped on PRs to keep feedback fast.
+  package-smoke:
+    if: github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [win-x64, win-arm64]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Package
+        shell: pwsh
+        run: ./eng/Package.ps1 -Version 0.0.0-ci.${{ github.run_number }} -Runtime ${{ matrix.runtime }}

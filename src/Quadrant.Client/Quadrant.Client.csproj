@@ -7,15 +7,25 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <RuntimeIdentifier Condition="$(NETCoreSdkPortableRuntimeIdentifier.EndsWith('-arm64'))">win-arm64</RuntimeIdentifier>
     <AssemblyName>Quadrant</AssemblyName>
+    <!-- Program.Main runs Velopack's hooks before the XAML app starts. -->
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+  </PropertyGroup>
+  <!-- A published app carries the .NET and Windows App SDK runtimes, so the Velopack package installs without either.
+       The MSIX tooling puts the app's resources.pri, with its compiled XAML, in the publish folder. -->
+  <PropertyGroup Condition="'$(_IsPublishing)' == 'true'">
+    <SelfContained>true</SelfContained>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <EnableMsixTooling>true</EnableMsixTooling>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.WinUI.Controls.SettingsControls" />
     <PackageReference Include="Microsoft.WindowsAppSDK.InteractiveExperiences" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" />
+    <PackageReference Include="Velopack" />
     <ProjectReference Include="..\Quadrant.Client.Core\Quadrant.Client.Core.csproj" />
-    <ProjectReference Include="..\Quadrant.Host.Agent\Quadrant.Host.Agent.csproj" ReferenceOutputAssembly="false" OutputItemType="HostAgentOutput" />
-    <ProjectReference Include="..\Quadrant.Host.Service\Quadrant.Host.Service.csproj" ReferenceOutputAssembly="false" OutputItemType="HostServiceOutput" />
+    <ProjectReference Include="..\Quadrant.Host.Agent\Quadrant.Host.Agent.csproj" ReferenceOutputAssembly="false" Private="false" OutputItemType="HostAgentOutput" />
+    <ProjectReference Include="..\Quadrant.Host.Service\Quadrant.Host.Service.csproj" ReferenceOutputAssembly="false" Private="false" OutputItemType="HostServiceOutput" />
   </ItemGroup>
 
   <!-- The shell starts the host agent, and installs the service, from a Host folder of its own, so the apps' files never mix. -->
@@ -29,6 +39,17 @@
       <_HostAgentFiles Include="$(_HostServiceDirectory)**\*" Exclude="$(_HostServiceDirectory)logs\**" />
     </ItemGroup>
     <Copy SourceFiles="@(_HostAgentFiles)" DestinationFiles="@(_HostAgentFiles->'$(OutDir)Host\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- A published app's Host folder holds NativeAOT builds of the agent and the service for the same runtime, which run as SYSTEM without a .NET install. -->
+  <Target Name="PublishHost" AfterTargets="Publish">
+    <MSBuild Projects="@(ProjectReference)" Condition="'%(ProjectReference.OutputItemType)' == 'HostAgentOutput' or '%(ProjectReference.OutputItemType)' == 'HostServiceOutput'"
+             Targets="Publish" Properties="RuntimeIdentifier=$(RuntimeIdentifier);PublishDir=$(PublishDir)Host\" />
+    <ItemGroup>
+      <_PublishedRequired Include="$(PublishDir)Quadrant.pri;$(PublishDir)Host\Quadrant.Host.Agent.exe;$(PublishDir)Host\Quadrant.Host.Service.exe;$(PublishDir)Host\msquic.dll;$(PublishDir)Host\D3D12\D3D12Core.dll" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(_PublishedRequired.Identity)')" Text="The published app has no %(_PublishedRequired.Identity)." />
+    <Error Condition="Exists('$(PublishDir)Host\Quadrant.Host.Service.dll')" Text="The published Host folder is not NativeAOT, so the service would need a .NET install to run as SYSTEM." />
   </Target>
   <Import Project="..\..\eng\Quic.targets" />
 </Project>

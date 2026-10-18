@@ -11,6 +11,8 @@
     <IsAotCompatible>true</IsAotCompatible>
     <InvariantGlobalization>true</InvariantGlobalization>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <!-- Releases set the version from the tag with -p:Version (eng/Package.ps1). -->
+    <Version>0.1.0</Version>
     <Authors>Quadrant contributors</Authors>
     <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
   </PropertyGroup>

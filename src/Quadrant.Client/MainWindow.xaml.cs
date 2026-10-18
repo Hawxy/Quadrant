@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Quadrant.Client.Updates;
 using Quadrant.Display;
 using Quadrant.Interop;
 using Quadrant.Protocol;
@@ -31,7 +32,8 @@ namespace Quadrant.Client;
 /// <see cref="RemoteSession"/> opens. Share this PC turns hosting on and off and shows how to reach this PC; while
 /// another PC pairs with it, every page shows the PIN to enter there. Its Screens section chooses whether a session
 /// turns the other screens off, and gives this PC's displays (dummy plugs) a mode through an EDID override, which goes
-/// back on its own unless the user keeps it. Settings holds the stream settings.
+/// back on its own unless the user keeps it. Settings holds the stream settings and the app's updates; a release found
+/// is also offered over every page.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
@@ -42,6 +44,7 @@ public sealed partial class MainWindow : Window
     private readonly HostBrowser _browser = new();
     private readonly DispatcherQueueTimer _hostTimer;
     private readonly ObservableCollection<HostEntry> _hosts = [];
+    private readonly AppUpdates _updates = new(new VelopackFeed());
     private readonly bool _ready;
     private int _refreshQueued;
     private RemoteSession? _session;
@@ -59,6 +62,7 @@ public sealed partial class MainWindow : Window
     private long _displaysAt;
     private bool _updatingTakeOver;
     private bool _displayBusy;
+    private bool _shutDown;
 
     public MainWindow()
     {
@@ -102,6 +106,11 @@ public sealed partial class MainWindow : Window
         _hostTimer.Start();
         _ = RefreshHostingAsync();
         _ = CheckServiceUpdateAsync();
+
+        UpdateCard.Header = $"Quadrant {AppUpdates.CurrentVersion(typeof(MainWindow).Assembly)}";
+        _updates.Changed += _ => DispatcherQueue.TryEnqueue(ShowUpdate);
+        ShowUpdate();
+        _ = _updates.RunAsync();
         _ready = true;
     }
 
@@ -185,7 +194,9 @@ public sealed partial class MainWindow : Window
         Show(InfoBarSeverity.Success, "The Quadrant service is installed. Your other PCs pair with it once, since it is a new host to them.");
     }
 
-    private async void OnUpdateServiceClick(object sender, RoutedEventArgs e)
+    private async void OnUpdateServiceClick(object sender, RoutedEventArgs e) => await UpdateServiceAsync();
+
+    private async Task UpdateServiceAsync()
     {
         if (!await RunServiceSetupAsync("Updating the Quadrant service...", () => ServiceHost.InstallAsync(allowCtrlAltDel: false), "update"))
             return;
@@ -254,11 +265,72 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>Offers to update the service when the app's Host folder has another build of it.</summary>
+    /// <summary>
+    /// Offers to update the service when the app's Host folder has another build of it. An app that restarted from
+    /// its own update, which the user chose, updates the service straight away, through a UAC prompt.
+    /// </summary>
     private async Task CheckServiceUpdateAsync()
     {
         var update = _host.IsService && await Task.Run(ServiceHost.NeedsUpdate);
         UpdateServiceCard.Visibility = update ? Visibility.Visible : Visibility.Collapsed;
+        if (!update)
+            return;
+
+        if (Environment.GetCommandLineArgs().Contains(AppUpdates.UpdateServiceArgument))
+            await UpdateServiceAsync();
+        else
+            Show(InfoBarSeverity.Warning, "The Quadrant service runs another version than this app. Update it on Share this PC.");
+    }
+
+    private async void OnCheckUpdatesClick(object sender, RoutedEventArgs e) => await _updates.CheckAsync();
+
+    /// <summary>Downloads the release found and restarts into it, after asking when that ends a stream.</summary>
+    private async void OnInstallUpdateClick(object sender, RoutedEventArgs e)
+    {
+        var streaming = _session is not null || _view.Status?.Client is not null;
+        if (streaming && !await ConfirmAsync("Update Quadrant now?", Wrapped("Quadrant restarts to update, which ends the streams running now."), "Update", ContentDialogButton.Primary))
+            return;
+
+        if (!await _updates.DownloadAsync())
+            return;
+
+        Shutdown();
+        try
+        {
+            _updates.Restart(updateService: _host.IsService);
+        }
+        catch (Exception ex)
+        {
+            Show(InfoBarSeverity.Error, $"Could not install the update: {ex.Message} Open Quadrant again to install it.");
+        }
+    }
+
+    private void OnUpdateBarClosed(InfoBar sender, object args) => _updates.Dismiss();
+
+    /// <summary>Shows the app's version and its updates in Settings, and offers a release found over every page.</summary>
+    private void ShowUpdate()
+    {
+        var status = _updates.Status;
+        var found = $"Quadrant {status.Version}";
+        var downloading = $"Downloading {found}: {status.Progress}%";
+        UpdateCard.Description = status switch
+        {
+            { State: UpdateState.Unavailable } => "This copy runs from a build, so it does not update itself. Installed copies update from GitHub releases.",
+            { State: UpdateState.Checking } => "Checking for updates...",
+            { State: UpdateState.Available, Error: { } error } => $"{found} is available. The download failed: {error}",
+            { State: UpdateState.Available } => $"{found} is available.",
+            { State: UpdateState.Downloading } => downloading,
+            { State: UpdateState.Ready } => $"{found} is downloaded. It installs when Quadrant restarts.",
+            { State: UpdateState.Failed } => $"Could not check for updates: {status.Error}",
+            _ => "Up to date.",
+        };
+        CheckUpdatesButton.Visibility = status.State is UpdateState.Unavailable ? Visibility.Collapsed : Visibility.Visible;
+        CheckUpdatesButton.IsEnabled = status.State is UpdateState.UpToDate or UpdateState.Failed;
+        InstallUpdateButton.Visibility = status.Version is not null ? Visibility.Visible : Visibility.Collapsed;
+        InstallUpdateButton.IsEnabled = UpdateBarButton.IsEnabled = status.State is UpdateState.Available or UpdateState.Ready;
+
+        UpdateBar.Message = status.State == UpdateState.Downloading ? downloading : $"{found} is ready to install.";
+        UpdateBar.IsOpen = _updates.ShouldOffer;
     }
 
     /// <summary>Asks the host for its state, then shows it; once a second, and after every change.</summary>
@@ -757,8 +829,15 @@ public sealed partial class MainWindow : Window
 
     private void OnNameLostFocus(object sender, RoutedEventArgs e) => SaveSettings();
 
-    private void OnClosed(object sender, WindowEventArgs args)
+    private void OnClosed(object sender, WindowEventArgs args) => Shutdown();
+
+    /// <summary>Saves the settings and ends what the app runs, once: when it closes, or before it restarts into an update.</summary>
+    private void Shutdown()
     {
+        if (_shutDown)
+            return;
+
+        _shutDown = true;
         SaveSettings();
         _hostTimer.Stop();
         _host.Close();

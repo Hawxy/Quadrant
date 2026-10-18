@@ -116,12 +116,13 @@ The Connect page shows a card for each host this client has paired with, most re
 - **The Quadrant service.** An agent the shell starts runs as the user, so Windows keeps it from UAC prompts, the lock screen, Windows Security dialogs and elevated windows. "Install the Quadrant service" installs the service (see [host.md](host.md#installing-and-steering-the-service)) after a UAC prompt, with an option to allow Ctrl+Alt+Del. From then on the service shares this PC, also while the shell is closed:
   - The switch turns the service's hosting on and off, starting the service if it was stopped. Allow pairing, the PIN banner and the connection details come from the service's agent. The shell never starts its own agent while the service is installed; installing it stops that agent and carries the switch over.
   - The service's agent is a new host to other PCs (its key is in the machine's store), so each pairs with it once.
-  - When the app's `Host` folder has another build than the one installed (an app update or a rebuild), "Update the service" installs it again, after a UAC prompt. "Remove" uninstalls it and goes back to the shell's own agent.
+  - When the app's `Host` folder has another build than the one installed (an app update or a rebuild), "Update the service" installs it again, after a UAC prompt. An app restarting from an update the user chose does this straight away. "Remove" uninstalls it and goes back to the shell's own agent.
   - An agent failure since the shell opened shows its last line; the logs are in `%ProgramData%\Quadrant\Logs`, which only administrators can read.
   - The shell asks Windows for the service's state and its pipe for the rest, off the window's thread once a second. Only the user at the console gets answers; in another session (Remote Desktop, a switched-away user) the page says so and the switch is disabled.
 - **Monitors.** The picker lists the host's monitors. Each chosen monitor opens in its own window.
 - **Settings.** The bitrate ceiling, the least FEC and the client's name are saved as they change. They live in `%LocalAppData%\Quadrant\Client\settings.json`, beside `identity.txt` and `hosts.txt`. The client's certificate is in the user's certificate store, its key in the TPM.
 - **Forget** removes a host and its pairing, after asking.
+- **Updates.** A copy installed from a release checks GitHub for a newer one when it opens and every 4 hours, offers it in a bar over every page, and restarts into it, updating the service too (see [packaging.md](packaging.md)). Settings shows the version under About.
 
 ## Running
 

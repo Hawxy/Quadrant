@@ -1,0 +1,102 @@
+# Tag a commit vX.Y.Z (or vX.Y.Z-suffix for a prerelease) and push the tag. Each package job runs eng/Package.ps1
+# for one architecture, with the previous release downloaded first so Velopack makes a delta package. The release job
+# then uploads every channel (win-x64, win-arm64) to one GitHub release, which the in-app updater (VelopackFeed)
+# reads, and attaches the symbols. Prereleases are marked as such, and installed apps do not update to them.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - id: tag
+        name: Derive version from tag
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "Tag ${{ github.ref_name }} is not vX.Y.Z or vX.Y.Z-suffix." }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+  package:
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        runtime: [win-x64, win-arm64]
+    # NativeAOT cross-compiles the arm64 Host on x64, with the image's C++ ARM64 build tools.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - run: dotnet tool restore
+
+      - name: Download previous release (enables delta packages)
+        run: >-
+          dotnet vpk download github --repoUrl ${{ github.server_url }}/${{ github.repository }}
+          --token ${{ secrets.GITHUB_TOKEN }} --channel ${{ matrix.runtime }}
+          --outputDir artifacts/package/${{ matrix.runtime }}/releases
+        continue-on-error: true # the first release has nothing to download
+
+      - name: Package
+        shell: pwsh
+        run: ./eng/Package.ps1 -Version ${{ needs.version.outputs.version }} -Runtime ${{ matrix.runtime }}
+
+      # The packages are compressed already.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.runtime }}
+          path: |
+            artifacts/package/${{ matrix.runtime }}/releases/
+            artifacts/package/${{ matrix.runtime }}/*-symbols.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  # One job uploads the channels in turn, so each after the first merges into the release the first created.
+  release:
+    needs: [version, package]
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - run: dotnet tool restore
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      # --merge allows re-runs to add assets to a release that already exists.
+      - name: Upload to GitHub release
+        shell: pwsh
+        run: |
+          $prerelease = @(if ($env:VERSION.Contains('-')) { '--pre' })
+          foreach ($channel in (Get-ChildItem artifacts -Directory).Name) {
+            dotnet vpk upload github --repoUrl ${{ github.server_url }}/${{ github.repository }} `
+              --token ${{ secrets.GITHUB_TOKEN }} --publish --merge @prerelease `
+              --releaseName "Quadrant $env:VERSION" --tag ${{ github.ref_name }} `
+              --channel $channel --outputDir artifacts/$channel/releases
+            if ($LASTEXITCODE) { throw "vpk upload failed for $channel." }
+          }
+
+      - name: Attach symbols
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload ${{ github.ref_name }} (Get-ChildItem artifacts -Recurse -Filter *-symbols.zip).FullName --clobber --repo ${{ github.repository }}
