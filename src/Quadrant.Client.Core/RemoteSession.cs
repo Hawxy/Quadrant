@@ -132,19 +132,21 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     private ClientConnection Connection => Volatile.Read(ref _connection);
 
     /// <summary>The hosts this client has paired with.</summary>
-    public static TrustStore PairedHosts(RemoteSessionOptions options) => new(Path.Combine(options.DataDirectory, "hosts.txt"));
+    public static TrustStore PairedHosts(RemoteSessionOptions options) => new FileTrustStore(Path.Combine(options.DataDirectory, "hosts.txt"));
 
     /// <summary>
     /// Connects and authenticates. A host this client has not paired with shows a PIN, and <paramref name="askPin"/>
     /// asks the user for it; without it, such a host throws <see cref="PairingRequiredException"/>.
     /// </summary>
-    public static async Task<RemoteSession> ConnectAsync(string host, RemoteSessionOptions options, PinPrompt? askPin, CancellationToken cancellationToken = default)
+    /// <param name="expectedFingerprint">The paired host the user chose, if any; another host at the address is refused.</param>
+    public static async Task<RemoteSession> ConnectAsync(
+        string host, RemoteSessionOptions options, PinPrompt? askPin, string? expectedFingerprint = null, CancellationToken cancellationToken = default)
     {
         var identity = Identity.LoadOrCreate(
             Path.Combine(SecureDirectory.Prepare(options.DataDirectory), "identity.txt"), options.ClientName, StoreLocation.CurrentUser, IdentityRole.Client);
         try
         {
-            var (connection, monitors) = await OpenAsync(host, identity, options, askPin, cancellationToken).ConfigureAwait(false);
+            var (connection, monitors) = await OpenAsync(host, identity, options, askPin, expectedFingerprint, cancellationToken).ConfigureAwait(false);
             IReadOnlyList<ScreenMatchInfo> matches = [];
             try
             {
@@ -168,9 +170,9 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
 
     /// <summary>Connects and authenticates, then waits for the host's monitors, which it sends first.</summary>
     private static async Task<(ClientConnection Connection, IReadOnlyList<MonitorInfo> Monitors)> OpenAsync(
-        string host, Identity identity, RemoteSessionOptions options, PinPrompt? askPin, CancellationToken cancellationToken)
+        string host, Identity identity, RemoteSessionOptions options, PinPrompt? askPin, string? expectedFingerprint, CancellationToken cancellationToken)
     {
-        var connection = await HostConnector.ConnectAsync(host, identity, PairedHosts(options), options.ClientName, askPin, cancellationToken).ConfigureAwait(false);
+        var connection = await HostConnector.ConnectAsync(host, identity, PairedHosts(options), options.ClientName, askPin, expectedFingerprint, cancellationToken).ConfigureAwait(false);
         try
         {
             var list = await connection.Control.ReceiveAsync<MonitorList>(cancellationToken).ConfigureAwait(false);
@@ -391,7 +393,6 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     {
         ConnectionChanged?.Invoke(reason);
         var address = RemoteEndPoint.ToString();
-        var fingerprint = HostFingerprint;
         var started = Stopwatch.GetTimestamp();
         while (true)
         {
@@ -399,13 +400,7 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
             {
                 using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
                 attempt.CancelAfter(AttemptTimeout);
-                var (connection, monitors) = await OpenAsync(address, _identity, _options, askPin: null, attempt.Token).ConfigureAwait(false);
-                if (connection.HostFingerprint != fingerprint)
-                {
-                    await connection.DisposeAsync().ConfigureAwait(false);
-                    return $"{reason} Another host now answers at {address}.";
-                }
-
+                var (connection, monitors) = await OpenAsync(address, _identity, _options, askPin: null, HostFingerprint, attempt.Token).ConfigureAwait(false);
                 Volatile.Write(ref _monitors, monitors);
                 var old = Interlocked.Exchange(ref _connection, connection);
                 await old.DisposeAsync().ConfigureAwait(false);
@@ -415,6 +410,10 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
             catch (PairingRequiredException)
             {
                 return $"{reason} The host no longer knows this PC; pair with it again.";
+            }
+            catch (HostMismatchException)
+            {
+                return $"{reason} Another host now answers at {address}.";
             }
             catch (Exception e) when (!token.IsCancellationRequested)
             {

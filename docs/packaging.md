@@ -40,7 +40,7 @@ NativeAOT needs Visual Studio's C++ workload. Packaging `win-arm64` on an x64 PC
   3. A release job. It uploads both channels to one GitHub release named "Quadrant X.Y.Z", the second merging into the release the first created, then attaches the symbols zips.
 - **Prereleases.** A tag with a suffix (`v0.3.0-beta.1`) makes a prerelease. Installed apps never update to a prerelease; install one from its Setup.exe.
 - **The repository must be public.** The app reads releases without a token.
-- **CI.** `.github/workflows/ci.yml` builds and tests the solution on every push and pull request. Tests that need a GPU, a monitor or the AV1 Video Extension skip themselves on the runner. On pushes to main it also packages both runtimes, to catch NativeAOT and packaging breaks before a tag does.
+- **CI.** `.github/workflows/ci.yml` builds and tests the solution on every push and pull request. Tests that need a GPU, a monitor or the AV1 Video Extension skip themselves on the runner. Packaging runs only in the release workflow, when a new tag is pushed.
 - **Signing.** Releases are unsigned, as Awizzy's are, so SmartScreen warns on the first run of Setup.exe. Signing can be added to the package step later through `vpk pack --signParams` (signtool) or `--azureTrustedSignFile`.
 
 ## How the app updates itself

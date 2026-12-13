@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 using Quadrant.Display;
 using Quadrant.Interop;
+using Quadrant.Transport.Control;
 using Quadrant.Transport.Hosting;
 using Quadrant.Transport.Security;
 
@@ -33,6 +34,7 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
     private Agent? _agent;
     private string? _failure;
     private DateTimeOffset? _failedAt;
+    private long _pairingAsked;
 
     public ServiceStatus Status()
     {
@@ -50,10 +52,13 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
             : status;
     }
 
+    /// <summary>Opens pairing once the agent is ready, which may be after hosting turns on; the pipe allows it only to administrators.</summary>
     public void AllowPairing()
     {
         lock (_lock)
-            _agent?.AllowPairing();
+            _pairingAsked = Stopwatch.GetTimestamp();
+
+        _wake.Release();
     }
 
     public void SetHosting(bool hosting)
@@ -163,6 +168,7 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
                     backoff = TimeSpan.FromTicks(Math.Min(backoff.Ticks * 2, MaxBackoff.Ticks));
                 }
 
+                RelayPairing();
                 await _wake.WaitAsync(PollInterval, stoppingToken);
             }
         }
@@ -176,6 +182,31 @@ internal sealed partial class AgentSupervisor(ILogger<AgentSupervisor> logger, I
                 agent.Stop();
                 Log.AgentStopped(logger, agent.ProcessId);
                 Release(agent);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Signals an asked-for pairing once the agent has published its status, by which time it listens for the signal.
+    /// A request older than a pairing window lapses.
+    /// </summary>
+    private void RelayPairing()
+    {
+        lock (_lock)
+        {
+            if (_pairingAsked == 0)
+                return;
+
+            if (Stopwatch.GetElapsedTime(_pairingAsked) > PairingWindow.Lifetime)
+            {
+                _pairingAsked = 0;
+                return;
+            }
+
+            if (_agent is { } agent && LocalHost.ReadStatus(LocalHost.MachineDataDirectory) is { } status && status.ProcessId == agent.ProcessId)
+            {
+                agent.AllowPairing();
+                _pairingAsked = 0;
             }
         }
     }
@@ -275,8 +306,9 @@ internal sealed class Agent : IDisposable
         try
         {
             var arguments = $"{launch.Arguments} --log \"{logFile}\" --stop-event {eventName} --supervisor {Environment.ProcessId}";
+            // Pairing opens only when an administrator asks (see AllowPairing), since a paired PC can answer UAC prompts.
             if (launch.AsService)
-                arguments += $" --sas-event {sasName} --pair-event {pairName}";
+                arguments += $" --sas-event {sasName} --pair-event {pairName} --pairing off";
 
             var directory = System.IO.Path.GetDirectoryName(launch.Path)!;
             var process = launch.AsService

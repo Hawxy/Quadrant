@@ -82,7 +82,12 @@ internal sealed class ServiceHost : IHostControl
         await SendAsync(pid => HostService.SetHostingAsync(pid, hosting)).ConfigureAwait(false);
     });
 
-    public Task AllowPairingAsync() => Task.Run(() => SendAsync(HostService.AllowPairingAsync));
+    /// <summary>Through a UAC prompt, since the service lets only administrators open pairing; a declined prompt changes nothing.</summary>
+    public async Task AllowPairingAsync()
+    {
+        if (await RunElevatedAsync(["allow-pairing"]).ConfigureAwait(false) is not (null or 0))
+            throw new HostServiceException("The Quadrant service did not open pairing.", unreachable: false);
+    }
 
     public Task SetPreferencesAsync(HostPreferences preferences) => Task.Run(() => SendAsync(pid => HostService.SetPreferencesAsync(pid, preferences)));
 
@@ -136,7 +141,9 @@ internal sealed class ServiceHost : IHostControl
     });
 
     /// <summary>Installs or updates the service; null when the user declined the UAC prompt, else the exit code.</summary>
-    public static Task<int?> InstallAsync(bool allowCtrlAltDel) => RunElevatedAsync(allowCtrlAltDel ? ["install", "--allow-ctrl-alt-del"] : ["install"]);
+    /// <param name="allowPairing">Opens pairing once hosting runs, for a new install that every PC must pair with.</param>
+    public static Task<int?> InstallAsync(bool allowCtrlAltDel, bool allowPairing) =>
+        RunElevatedAsync(["install", .. allowCtrlAltDel ? ["--allow-ctrl-alt-del"] : (string[])[], .. allowPairing ? ["--allow-pairing"] : (string[])[]]);
 
     public static Task<int?> UninstallAsync() => RunElevatedAsync(["uninstall"]);
 

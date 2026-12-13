@@ -10,6 +10,9 @@ public class ControlProtocolException(string message) : Exception(message);
 /// <summary>The host does not know this client, and the client had no way to ask for the PIN the host shows.</summary>
 public sealed class PairingRequiredException() : ControlProtocolException("The host requires pairing: enter the PIN it shows.");
 
+/// <summary>A host other than the one expected answered at the address.</summary>
+public sealed class HostMismatchException(string host) : ControlProtocolException($"Another PC answered at {host}. If that PC was set up again, forget it and pair with it again.");
+
 /// <summary>The user did not enter the PIN the host showed.</summary>
 public sealed class PairingCanceledException() : ControlProtocolException("Pairing was canceled.");
 

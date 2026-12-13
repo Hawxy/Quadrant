@@ -15,7 +15,7 @@ public class QuicConnectionTests
         Skip.When(!QuicListener.IsSupported, "QUIC is not available.");
         await using var host = await HostFixture.StartAsync(openPairing: true);
         using var identity = Identity.CreateEphemeral("client");
-        var knownHosts = new TrustStore(null);
+        var knownHosts = new FileTrustStore(null);
 
         // The host shows a PIN only while a client is pairing.
         await Assert.That(host.Pairing.Attempt).IsNull();
@@ -68,15 +68,49 @@ public class QuicConnectionTests
         });
 
         // Two PINs in a row match by chance once in a million runs.
-        for (var i = 0; i < 2; i++)
+        for (var i = 0; i < PairingWindow.MaxFailures; i++)
         {
-            await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", askWrongPin))
+            await Assert.That(host.Pairing.IsOpen).IsTrue();
+            await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new FileTrustStore(null), "c", askWrongPin))
                 .Throws<ControlProtocolException>();
             await WaitForNoAttemptAsync(host.Pairing);
         }
 
         await Assert.That(pins[1]).IsNotEqualTo(pins[0]);
         await Assert.That(host.Clients.Peers.Count).IsEqualTo(0);
+        await Assert.That(host.Pairing.IsOpen).IsFalse();
+    }
+
+    [Test]
+    public async Task Pairing_closes_when_its_time_is_up()
+    {
+        var pairing = new PairingWindow();
+        pairing.Open(TimeSpan.FromMilliseconds(50));
+        await Assert.That(pairing.IsOpen).IsTrue();
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (pairing.IsOpen && watch.Elapsed < TimeSpan.FromSeconds(5))
+            await Task.Delay(10);
+
+        await Assert.That(pairing.IsOpen).IsFalse();
+    }
+
+    [Test]
+    public async Task A_client_refuses_another_paired_host_in_place_of_the_one_it_chose()
+    {
+        Skip.When(!QuicListener.IsSupported, "QUIC is not available.");
+        await using var host = await HostFixture.StartAsync(openPairing: false);
+        using var identity = Identity.CreateEphemeral("client");
+        using var chosen = Identity.CreateEphemeral("chosen host");
+        host.Clients.Add(identity.Certificate, "c");
+        var hosts = new FileTrustStore(null);
+        hosts.Add(host.Identity.Certificate, "test host");
+        hosts.Add(chosen.Certificate, "chosen host");
+
+        await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, hosts, "c", askPin: null, expectedFingerprint: chosen.Fingerprint))
+            .Throws<HostMismatchException>();
+        await using var right = await HostConnector.ConnectAsync(host.Address, identity, hosts, "c", askPin: null, expectedFingerprint: host.Identity.Fingerprint);
+        await Assert.That(right.HostFingerprint).IsEqualTo(host.Identity.Fingerprint);
     }
 
     [Test]
@@ -86,7 +120,7 @@ public class QuicConnectionTests
         await using var host = await HostFixture.StartAsync(openPairing: true);
         using var identity = Identity.CreateEphemeral("client");
 
-        await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", _ => Task.FromResult<int?>(null)))
+        await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new FileTrustStore(null), "c", _ => Task.FromResult<int?>(null)))
             .Throws<PairingCanceledException>();
         await WaitForNoAttemptAsync(host.Pairing);
         await Assert.That(host.Pairing.IsOpen).IsTrue();
@@ -99,7 +133,7 @@ public class QuicConnectionTests
         await using var host = await HostFixture.StartAsync(openPairing: false);
         using var identity = Identity.CreateEphemeral("client");
 
-        var error = await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", _ => Task.FromResult<int?>(123_456)))
+        var error = await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new FileTrustStore(null), "c", _ => Task.FromResult<int?>(123_456)))
             .Throws<ControlProtocolException>();
         await Assert.That(error!.Message).Contains("pairing is turned off");
     }
@@ -112,8 +146,8 @@ public class QuicConnectionTests
         using var identity = Identity.CreateEphemeral("client");
 
         // The host trusts the client, but the client has no record of this host, so it asks to pair.
-        host.Clients.Add(identity.Fingerprint, "c");
-        await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new TrustStore(null), "c", askPin: null))
+        host.Clients.Add(identity.Certificate, "c");
+        await Assert.That(async () => await HostConnector.ConnectAsync(host.Address, identity, new FileTrustStore(null), "c", askPin: null))
             .Throws<ControlProtocolException>();
     }
 
@@ -150,7 +184,7 @@ public class QuicConnectionTests
         public static async Task<HostFixture> StartAsync(bool openPairing)
         {
             var identity = Identity.CreateEphemeral("host");
-            var clients = new TrustStore(null);
+            var clients = new FileTrustStore(null);
             var pairing = new PairingWindow();
             if (openPairing)
                 pairing.Open();

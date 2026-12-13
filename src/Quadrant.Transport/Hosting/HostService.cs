@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Quadrant.Interop;
+using Quadrant.Transport.Security;
 
 namespace Quadrant.Transport.Hosting;
 
@@ -86,10 +87,10 @@ public static class HostService
     public static string InstallDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Quadrant", "Host");
 
     /// <summary>The service's settings.</summary>
-    public static string DataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Quadrant", "Service");
+    public static string DataDirectory => Path.Combine(SecureDirectory.MachineRoot, "Service");
 
     /// <summary>The service's agent logs and the install log; only administrators can read them, since agents log PINs.</summary>
-    public static string LogDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Quadrant", "Logs");
+    public static string LogDirectory => Path.Combine(SecureDirectory.MachineRoot, "Logs");
 
     /// <summary>
     /// The files of a Host folder that belong in the install, relative to it. Logs from a console run stay out, and
@@ -132,7 +133,8 @@ public static class HostService
         timeout.CancelAfter(HostServicePipe.RequestTimeout);
         try
         {
-            await using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            // Identification lets the service check who asks, without acting as the caller.
+            await using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
             await pipe.ConnectAsync(timeout.Token).ConfigureAwait(false);
             if (PipePeer.ServerProcessId(pipe.SafePipeHandle) != serviceProcessId)
                 throw new HostServiceException("Another program is posing as the Quadrant service.", unreachable: false);
@@ -157,7 +159,8 @@ public static class HostService
 /// <summary>
 /// The service's end of its pipe: answers one request per connection, one connection at a time. Interactive users can
 /// connect, but only a process in the console session gets an answer, since only the person at the screen should see
-/// the PIN or let other PCs in.
+/// the PIN or let other PCs in. Only an elevated administrator may open pairing, since a paired PC can answer UAC
+/// prompts; unelevated code at the console could otherwise pair a client of its own and approve its own elevation.
 /// </summary>
 public sealed class HostServicePipe : IAsyncDisposable
 {
@@ -235,6 +238,8 @@ public sealed class HostServicePipe : IAsyncDisposable
             {
                 switch (request.Command)
                 {
+                    case ServiceCommand.AllowPairing when !CallerIsAdministrator(pipe):
+                        throw new HostServiceException("Allowing pairing needs an administrator, since a paired PC can answer UAC prompts.", unreachable: false);
                     case ServiceCommand.AllowPairing:
                         handler.AllowPairing();
                         break;
@@ -265,6 +270,26 @@ public sealed class HostServicePipe : IAsyncDisposable
 
         await WriteAsync(pipe, reply, HostServiceJson.Default.ServiceReply, token).ConfigureAwait(false);
         pipe.WaitForPipeDrain();
+    }
+
+    /// <summary>The caller's token holds Administrators, as only an elevated administrator's does.</summary>
+    private static bool CallerIsAdministrator(NamedPipeServerStream pipe)
+    {
+        var administrator = false;
+        try
+        {
+            pipe.RunAsClient(() =>
+            {
+                using var caller = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
+                administrator = new WindowsPrincipal(caller).IsInRole(WindowsBuiltInRole.Administrator);
+            });
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // A client that allows no identification.
+        }
+
+        return administrator;
     }
 
     /// <summary>Full control for this process's account (SYSTEM, as a service), and reading and writing for interactive users.</summary>

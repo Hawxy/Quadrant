@@ -1,3 +1,4 @@
+using System.Security.Principal;
 using Quadrant.Interop;
 using Quadrant.Transport.Control;
 using Quadrant.Transport.Hosting;
@@ -22,17 +23,38 @@ public class HostServiceTests
     }
 
     [Test]
-    public async Task Turns_hosting_on_and_opens_pairing()
+    public async Task Turns_hosting_on()
     {
         var handler = new Handler();
         var name = PipeName();
         await using var pipe = new HostServicePipe(handler, () => ThisSession, e => throw e, name);
 
         var status = await HostService.SendAsync(new ServiceRequest(ServiceCommand.SetHosting, Hosting: true), Environment.ProcessId, name, default);
-        await HostService.SendAsync(new ServiceRequest(ServiceCommand.AllowPairing), Environment.ProcessId, name, default);
 
         await Assert.That(status.Hosting).IsTrue();
-        await Assert.That(handler.PairingRequests).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task Opens_pairing_only_for_an_elevated_administrator()
+    {
+        var handler = new Handler();
+        var name = PipeName();
+        await using var pipe = new HostServicePipe(handler, () => ThisSession, e => throw e, name);
+        using var self = WindowsIdentity.GetCurrent();
+        var administrator = new WindowsPrincipal(self).IsInRole(WindowsBuiltInRole.Administrator);
+
+        var request = () => HostService.SendAsync(new ServiceRequest(ServiceCommand.AllowPairing), Environment.ProcessId, name, default);
+        if (administrator)
+        {
+            await request();
+            await Assert.That(handler.PairingRequests).IsEqualTo(1);
+        }
+        else
+        {
+            var refused = await Assert.ThrowsAsync<HostServiceException>(request);
+            await Assert.That(refused!.Message).Contains("administrator");
+            await Assert.That(handler.PairingRequests).IsEqualTo(0);
+        }
     }
 
     [Test]

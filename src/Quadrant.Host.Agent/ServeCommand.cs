@@ -11,9 +11,13 @@ namespace Quadrant.Host.Agent;
 
 internal enum PairingMode
 {
-    /// <summary>Open until the first client pairs.</summary>
+    /// <summary>Open at the start while no client is paired, until one pairs or the window ends.</summary>
     Auto,
+
+    /// <summary>Open with no time limit; failed attempts still close it.</summary>
     On,
+
+    /// <summary>Opens only when the app or the service asks.</summary>
     Off,
 }
 
@@ -83,12 +87,14 @@ internal static class ServeCommand
         if (screens.RecoverLeftover() is { } recovered)
             Console.WriteLine(recovered);
 
-        using var identity = Identity.LoadOrCreate(
-            Path.Combine(options.DataDirectory, "identity.txt"), options.HostName, ServeOptions.IsSystem ? StoreLocation.LocalMachine : StoreLocation.CurrentUser, IdentityRole.Server);
-        var clients = new TrustStore(Path.Combine(options.DataDirectory, "clients.txt"));
+        var location = ServeOptions.IsSystem ? StoreLocation.LocalMachine : StoreLocation.CurrentUser;
+        using var identity = Identity.LoadOrCreate(Path.Combine(options.DataDirectory, "identity.txt"), options.HostName, location, IdentityRole.Server);
+        var clients = new CertificateTrustStore(CertificateTrustStore.HostClients, location);
         var pairing = new PairingWindow();
         pairing.Changed += PrintPairing(pairing);
-        if (options.Pairing == PairingMode.On || (options.Pairing == PairingMode.Auto && clients.Peers.Count == 0))
+        if (options.Pairing == PairingMode.On)
+            pairing.Open(lifetime: null);
+        else if (options.Pairing == PairingMode.Auto && clients.Peers.Count == 0)
             pairing.Open();
 
         using var media = new MediaSocket(options.Port + 1);

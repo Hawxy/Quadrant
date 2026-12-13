@@ -37,7 +37,7 @@ public static class LocalHost
     public static string UserDataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Quadrant", "Host");
 
     /// <summary>The data directory of the agent the service starts as SYSTEM.</summary>
-    public static string MachineDataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Quadrant", "Host");
+    public static string MachineDataDirectory => Path.Combine(SecureDirectory.MachineRoot, "Host");
 
     /// <summary>Signalled to stop the agent.</summary>
     public static string StopEventName(int processId) => $@"Local\Quadrant.Host.Stop.{processId}";
@@ -54,7 +54,7 @@ public static class LocalHost
     public static void DeleteStatus(string dataDirectory) => File.Delete(Path.Combine(dataDirectory, StatusFile));
 
     public static HostPreferences ReadPreferences(string dataDirectory) =>
-        JsonFile.Load(Path.Combine(dataDirectory, PreferencesFile), HostStatusJson.Default.HostPreferences) ?? new HostPreferences();
+        JsonFile.Load(Path.Combine(SecureDirectory.Prepare(dataDirectory), PreferencesFile), HostStatusJson.Default.HostPreferences) ?? new HostPreferences();
 
     public static void WritePreferences(string dataDirectory, HostPreferences preferences) =>
         JsonFile.Save(Path.Combine(SecureDirectory.Prepare(dataDirectory), PreferencesFile), preferences, HostStatusJson.Default.HostPreferences);

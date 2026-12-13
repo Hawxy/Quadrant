@@ -186,7 +186,7 @@ public sealed partial class MainWindow : Window
             return;
 
         var hosting = _view.State is HostingState.Starting or HostingState.Running;
-        if (!await RunServiceSetupAsync("Installing the Quadrant service...", () => ServiceHost.InstallAsync(allowCtrlAltDel.IsChecked == true), "install"))
+        if (!await RunServiceSetupAsync("Installing the Quadrant service...", () => ServiceHost.InstallAsync(allowCtrlAltDel.IsChecked == true, allowPairing: true), "install"))
             return;
 
         // Both hosts listen on the same ports, so this app's own agent stops before the service's starts.
@@ -198,7 +198,7 @@ public sealed partial class MainWindow : Window
 
     private async Task UpdateServiceAsync()
     {
-        if (!await RunServiceSetupAsync("Updating the Quadrant service...", () => ServiceHost.InstallAsync(allowCtrlAltDel: false), "update"))
+        if (!await RunServiceSetupAsync("Updating the Quadrant service...", () => ServiceHost.InstallAsync(allowCtrlAltDel: false, allowPairing: false), "update"))
             return;
 
         UpdateServiceCard.Visibility = Visibility.Collapsed;
@@ -691,7 +691,7 @@ public sealed partial class MainWindow : Window
         PairingCard.Header = status.PairingOpen ? "Pairing is on" : "Pairing is off";
         PairingCard.Description = status.PairingOpen
             ? "Connect from the new PC. This PC then shows a PIN to enter there."
-            : $"{PairedCount(status.PairedClients)} paired with this one. Allow pairing to add another; it turns off again once one pairs.";
+            : $"{PairedCount(status.PairedClients)} paired with this one. Allow pairing to add another{(_host.IsService ? ", as an administrator" : "")}; it turns off again once one pairs, after {PairingWindow.Lifetime.TotalMinutes:0} minutes, or after {PairingWindow.MaxFailures} wrong PINs.";
         PairButton.Visibility = status.PairingOpen ? Visibility.Collapsed : Visibility.Visible;
         UpdateAddresses(status.ControlPort);
     }
@@ -805,7 +805,7 @@ public sealed partial class MainWindow : Window
     private static HostEntry? Entry(object sender) => (sender as FrameworkElement)?.Tag as HostEntry;
 
     /// <summary>A paired host found on the network is reached at its current address, which may have changed.</summary>
-    private void Connect(HostEntry entry) => _ = ConnectAsync(entry.Address, entry.Name, rememberAs: entry.Recent?.Address);
+    private void Connect(HostEntry entry) => _ = ConnectAsync(entry.Address, entry.Name, rememberAs: entry.Recent?.Address, expectedFingerprint: entry.Recent?.Fingerprint);
 
     private async Task ForgetAsync(RecentHost host)
     {
@@ -847,7 +847,8 @@ public sealed partial class MainWindow : Window
 
     /// <param name="name">The host's name, when known.</param>
     /// <param name="rememberAs">The address to keep in the recent list, when it differs from the one used now.</param>
-    private async Task ConnectAsync(string address, string? name = null, string? rememberAs = null)
+    /// <param name="expectedFingerprint">The paired host chosen, so that no other host can answer in its place.</param>
+    private async Task ConnectAsync(string address, string? name = null, string? rememberAs = null, string? expectedFingerprint = null)
     {
         if (address.Length == 0 || _session is not null || Busy.IsActive)
             return;
@@ -861,7 +862,7 @@ public sealed partial class MainWindow : Window
         RemoteSession? session = null;
         try
         {
-            session = await Task.Run(() => RemoteSession.ConnectAsync(address, options, askPin));
+            session = await Task.Run(() => RemoteSession.ConnectAsync(address, options, askPin, expectedFingerprint));
             SetBusy(null);
             _settings.Remember(rememberAs ?? address, session.HostName, session.HostFingerprint);
             _settings.Save();

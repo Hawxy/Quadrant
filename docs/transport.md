@@ -17,9 +17,11 @@ The control listener runs in the agent. When the agent restarts (the service mov
 
 QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control stream. Both sides present self-signed ECDSA P-256 certificates. Trust is a pinned SHA-256 fingerprint, not a certificate chain:
 
-- The host keeps `clients.txt`. A client whose certificate is listed gets `Welcome`.
+- The host keeps its paired clients' certificates in the `Quadrant Clients` certificate store. A client whose certificate is there gets `Welcome`.
 - The client keeps `hosts.txt`. It refuses a host it does not know, and then asks to pair (`Hello.RequestPairing`) even if the host already trusts it, because any host can say `Welcome`.
-- An unknown client is paired only while the host's pairing window is open. `serve --pairing auto` (the default) opens it until the first client pairs; `on` keeps it open; `off` never opens it.
+- Connecting to a paired host's card, or reconnecting, passes that host's fingerprint, and the client refuses any other certificate before saying `Hello` (`HostMismatchException`). Otherwise one paired host could answer at another's address, which a typed address, a changed lease or an unauthenticated discovery record can point anywhere.
+- An unknown client is paired only while the host's pairing window is open. The window closes after 5 minutes, after 3 failed attempts (a wrong PIN, a canceled prompt or a dropped connection), and once a client pairs, so a PIN cannot be guessed by trying again and again. `serve --pairing auto` (the default) opens it at the start while no client is paired; `on` opens it with no time limit, though failed attempts still close it; `off` opens it only when asked.
+- The service starts its agent with `--pairing off`, and its pipe opens pairing only for an elevated administrator: the app's Allow pairing runs `Quadrant.Host.Service.exe allow-pairing` through a UAC prompt, and a new install opens pairing as part of its own prompt (`install --allow-pairing`). A paired PC can answer UAC prompts through the SYSTEM agent, so unelevated code at the console must not be able to pair a client of its own. The PIN still shows to the person at the console, so code running as that user could read it while a window they opened lasts.
 - The host makes up a PIN for each attempt and shows it only while that attempt runs: in the shell on the host, and in the agent's console or log. After `PairingRequired` the client keeps the connection open while the user reads the PIN and types it in (`HostConnector`'s `PinPrompt`); the host waits up to 2 minutes for it. Canceling the prompt closes the connection, which ends the attempt on the host.
 
 `PinPairing` proves the six-digit PIN (20 bits) one bit per round, binding both certificate fingerprints as each side saw them. This is the passkey-entry scheme from Bluetooth Secure Simple Pairing, with HMAC-SHA256 commitments. Each round goes host commit, client commit, host opens, client opens. A side that sees a commitment fail stops before opening its own.
@@ -34,8 +36,11 @@ QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control
   - The client's key is created in the TPM (Microsoft Platform Crypto Provider) when there is one, so it cannot be copied off the machine even by an administrator. It costs a TPM signature per handshake: a reconnect takes about 80 ms on loopback.
   - The host's key is in the software key storage provider, still not exportable, because Schannel cannot use a TPM key for the server side of a handshake (finding 9).
   - The agent the service starts runs as SYSTEM and keeps its certificate in the machine's store (`LocalMachine\My`), usable by SYSTEM and Administrators only. An agent started by hand, and every client, uses the user's store (`CurrentUser\My`).
-- **Trust lists** (`clients.txt`, `hosts.txt`) hold fingerprints, which are not secret, but whoever can change them decides who is trusted. `SecureDirectory` gives the data folder an access list of its owner, SYSTEM and Administrators only, with inheritance cut off. It refuses a folder that another account created first, so nobody can plant a trust list in `%ProgramData%` before the service runs.
-- **Data folders.** The SYSTEM agent uses `%ProgramData%\Quadrant\Host`, an agent started by hand `%LocalAppData%\Quadrant\Host`, and the client `%LocalAppData%\Quadrant\Client`.
+- **Trust lists** decide who is trusted, so only their owner may change them.
+  - The host's is the `Quadrant Clients` store, holding each paired client's certificate under the client's name (`CertificateTrustStore`). The SYSTEM agent uses the machine's store, which only SYSTEM and Administrators can change; an agent started by hand uses the user's.
+  - The client's is `hosts.txt` in its data folder, one fingerprint and name per line (`FileTrustStore`).
+- **Data folders** get an access list of their owner, SYSTEM and Administrators only, with inheritance cut off (`SecureDirectory`). A folder that another account created first, or a link to another folder, is refused, so nobody can plant files for the agent or service to read. ProgramData lets every user create folders, so `%ProgramData%\Quadrant` itself is secured before anything in it, by the installer and again whenever the service or agent opens a folder there.
+- **Where the data folders are.** The SYSTEM agent uses `%ProgramData%\Quadrant\Host`, an agent started by hand `%LocalAppData%\Quadrant\Host`, and the client `%LocalAppData%\Quadrant\Client`.
 
 ### Session
 

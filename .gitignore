@@ -485,3 +485,7 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+docs/dp-emulator.md
+
+docs/dummy-plugs.md

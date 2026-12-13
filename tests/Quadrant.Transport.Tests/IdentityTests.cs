@@ -49,9 +49,9 @@ public class IdentityTests
             using var clientIdentity = Identity.LoadOrCreate(clientReference, "identity test client", StoreLocation.CurrentUser, IdentityRole.Client);
             var pairing = new PairingWindow();
             pairing.Open();
-            await using var listener = await HostListener.StartAsync(new HostListenerOptions(hostIdentity, new TrustStore(null), "test host", pairing) { Port = 0 });
+            await using var listener = await HostListener.StartAsync(new HostListenerOptions(hostIdentity, new FileTrustStore(null), "test host", pairing) { Port = 0 });
             var address = $"127.0.0.1:{listener.LocalEndPoint.Port}";
-            var hosts = new TrustStore(null);
+            var hosts = new FileTrustStore(null);
 
             await using (var first = await HostConnector.ConnectAsync(address, clientIdentity, hosts, "c", _ => Task.FromResult<int?>(int.Parse(pairing.Attempt!.Pin))))
             {
@@ -81,5 +81,66 @@ public class IdentityTests
         var security = new DirectoryInfo(path).GetAccessControl();
         await Assert.That(security.AreAccessRulesProtected).IsTrue();
         await Assert.That(security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Count).IsEqualTo(3);
+    }
+
+    [Test]
+    public async Task A_link_to_another_directory_is_not_prepared()
+    {
+        using var directory = new TemporaryDirectory();
+        var target = Directory.CreateDirectory(Path.Combine(directory.Path, "target")).FullName;
+        var link = Path.Combine(directory.Path, "data");
+        using (var mklink = Process.Start(new ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target]) { CreateNoWindow = true, RedirectStandardOutput = true })!)
+            await mklink.WaitForExitAsync();
+
+        await Assert.That(Directory.Exists(link)).IsTrue();
+        await Assert.That(() => SecureDirectory.Prepare(link)).Throws<UnauthorizedAccessException>();
+        await Assert.That(new DirectoryInfo(target).GetAccessControl().AreAccessRulesProtected).IsFalse();
+    }
+
+    [Test]
+    public async Task A_trust_file_keeps_its_peers_and_reads_older_lines()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Path, "hosts.txt");
+        File.WriteAllLines(path, ["AA11\told host\t2026-01-01T00:00:00.0000000+00:00"]);
+        using var peer = Identity.CreateEphemeral("host");
+
+        new FileTrustStore(path).Add(peer.Certificate, "new\thost");
+
+        var reloaded = new FileTrustStore(path);
+        await Assert.That(reloaded.TryGet("aa11", out var old)).IsTrue();
+        await Assert.That(old.Name).IsEqualTo("old host");
+        await Assert.That(reloaded.TryGet(peer.Fingerprint, out var added)).IsTrue();
+        await Assert.That(added.Name).IsEqualTo("new host");
+        await Assert.That(reloaded.Remove(peer.Fingerprint)).IsTrue();
+        await Assert.That(new FileTrustStore(path).Peers.Count).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task A_certificate_trust_store_keeps_the_certificates_without_their_keys()
+    {
+        var storeName = $"Quadrant Test {Guid.NewGuid():N}";
+        using var peer = Identity.CreateEphemeral("client");
+        try
+        {
+            new CertificateTrustStore(storeName, StoreLocation.CurrentUser).Add(peer.Certificate, "test client");
+
+            var reloaded = new CertificateTrustStore(storeName, StoreLocation.CurrentUser);
+            await Assert.That(reloaded.TryGet(peer.Fingerprint, out var added)).IsTrue();
+            await Assert.That(added.Name).IsEqualTo("test client");
+            using (var store = new X509Store(storeName, StoreLocation.CurrentUser))
+            {
+                store.Open(OpenFlags.ReadOnly);
+                await Assert.That(store.Certificates.Count).IsEqualTo(1);
+                await Assert.That(store.Certificates[0].HasPrivateKey).IsFalse();
+            }
+
+            await Assert.That(reloaded.Remove(peer.Fingerprint)).IsTrue();
+            await Assert.That(new CertificateTrustStore(storeName, StoreLocation.CurrentUser).Peers.Count).IsEqualTo(0);
+        }
+        finally
+        {
+            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree($@"Software\Microsoft\SystemCertificates\{storeName}", throwOnMissingSubKey: false);
+        }
     }
 }

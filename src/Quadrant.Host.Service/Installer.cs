@@ -26,14 +26,16 @@ internal static class Installer
     /// <summary>
     /// Copies the service and agent to Program Files, registers the service to start with Windows, lets the agent
     /// through the firewall on private and domain networks, and starts it. <c>--allow-ctrl-alt-del</c> also lets
-    /// services press Ctrl+Alt+Del. Run again to update an installed service; its settings and pairings stay.
+    /// services press Ctrl+Alt+Del, and <c>--allow-pairing</c> opens pairing once hosting runs, so a new install
+    /// needs no second UAC prompt to pair. Run again to update an installed service; its settings and pairings stay.
     /// </summary>
     public static int Install(ReadOnlySpan<string> args)
     {
-        var allowSecureAttention = args is ["--allow-ctrl-alt-del"];
-        if (!allowSecureAttention && args.Length > 0)
+        var allowSecureAttention = args.Contains("--allow-ctrl-alt-del");
+        var allowPairing = args.Contains("--allow-pairing");
+        if (args.Length != (allowSecureAttention ? 1 : 0) + (allowPairing ? 1 : 0))
         {
-            Console.Error.WriteLine("Usage: install [--allow-ctrl-alt-del]");
+            Console.Error.WriteLine("Usage: install [--allow-ctrl-alt-del] [--allow-pairing]");
             return 1;
         }
 
@@ -59,6 +61,12 @@ internal static class Installer
 
             log.WriteLine("Starting the service.");
             WindowsService.Start(HostService.ServiceName, ServiceTimeout);
+
+            if (allowPairing)
+            {
+                log.WriteLine("Allowing pairing.");
+                PairingCommand.Send();
+            }
         });
     }
 
@@ -99,7 +107,18 @@ internal static class Installer
             }
         }
 
-        SecureDirectory.Prepare(HostService.LogDirectory);
+        // Before the service first runs, so it never reads a folder someone else made.
+        try
+        {
+            foreach (var directory in (string[])[HostService.LogDirectory, HostService.DataDirectory, LocalHost.MachineDataDirectory])
+                SecureDirectory.Prepare(directory);
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException)
+        {
+            Console.Error.WriteLine(e.Message);
+            return 1;
+        }
+
         using var log = new StreamWriter(Path.Combine(HostService.LogDirectory, "install.log"), append: true) { AutoFlush = true };
         log.WriteLine($"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {action} from {AppContext.BaseDirectory}");
         try

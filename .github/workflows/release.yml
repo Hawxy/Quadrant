@@ -1,7 +1,8 @@
-# Tag a commit vX.Y.Z (or vX.Y.Z-suffix for a prerelease) and push the tag. Each package job runs eng/Package.ps1
-# for one architecture, with the previous release downloaded first so Velopack makes a delta package. The release job
-# then uploads every channel (win-x64, win-arm64) to one GitHub release, which the in-app updater (VelopackFeed)
-# reads, and attaches the symbols. Prereleases are marked as such, and installed apps do not update to them.
+# Tag a commit vX.Y.Z (or vX.Y.Z-suffix for a prerelease) and push the tag; only a newly created tag releases, not a
+# moved or deleted one. Each package job runs eng/Package.ps1 for one architecture, with the previous release
+# downloaded first so Velopack makes a delta package. The release job then uploads every channel (win-x64, win-arm64)
+# to one GitHub release, which the in-app updater (VelopackFeed) reads, and attaches the symbols. Prereleases are
+# marked as such, and installed apps do not update to them.
 name: Release
 
 on:
@@ -13,6 +14,7 @@ permissions:
 
 jobs:
   version:
+    if: github.event.created
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.tag.outputs.version }}

@@ -50,7 +50,7 @@ internal static class Program
                 return ConnectAsync(options).GetAwaiter().GetResult();
             case "hosts":
                 foreach (var host in hosts.Peers)
-                    Console.WriteLine($"{host.Name}  {Identity.Display(host.Fingerprint)}  paired {host.Paired:u}");
+                    Console.WriteLine($"{host.Name}  {Identity.Display(host.Fingerprint)}");
 
                 return 0;
             case "discover":
@@ -86,7 +86,7 @@ internal static class Program
         RemoteSession session;
         try
         {
-            session = await RemoteSession.ConnectAsync(options.Host!, options.Session, AskPinAsync, stop.Token);
+            session = await RemoteSession.ConnectAsync(options.Host!, options.Session, AskPinAsync, cancellationToken: stop.Token);
         }
         catch (Exception e) when (e is ControlProtocolException or QuicException or System.Net.Sockets.SocketException or OperationCanceledException)
         {

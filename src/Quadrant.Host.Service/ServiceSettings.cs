@@ -11,15 +11,11 @@ internal sealed class ServiceSettings
     /// <summary>Other PCs may connect. Off until the app turns it on.</summary>
     public bool Hosting { get; set; }
 
-    private static string FilePath => Path.Combine(HostService.DataDirectory, "settings.json");
+    private static string FilePath => Path.Combine(SecureDirectory.Prepare(HostService.DataDirectory), "settings.json");
 
     public static ServiceSettings Load() => JsonFile.Load(FilePath, ServiceSettingsJson.Default.ServiceSettings) ?? new ServiceSettings();
 
-    public void Save()
-    {
-        SecureDirectory.Prepare(HostService.DataDirectory);
-        JsonFile.Save(FilePath, this, ServiceSettingsJson.Default.ServiceSettings);
-    }
+    public void Save() => JsonFile.Save(FilePath, this, ServiceSettingsJson.Default.ServiceSettings);
 }
 
 [JsonSerializable(typeof(ServiceSettings))]

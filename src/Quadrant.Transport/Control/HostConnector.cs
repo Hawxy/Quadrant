@@ -37,7 +37,13 @@ public static class HostConnector
 {
     /// <param name="host">A host name or IP address, optionally with ":port".</param>
     /// <param name="askPin">Asked for the PIN when the host requires pairing; null connects only to an already paired host.</param>
-    public static async Task<ClientConnection> ConnectAsync(string host, Identity identity, TrustStore hosts, string clientName, PinPrompt? askPin, CancellationToken cancellationToken = default)
+    /// <param name="expectedFingerprint">
+    /// The paired host the user chose, when it is one. Any other certificate is refused, even another paired host's,
+    /// since the address may now lead elsewhere.
+    /// </param>
+    /// <exception cref="HostMismatchException">Another host answered than <paramref name="expectedFingerprint"/>.</exception>
+    public static async Task<ClientConnection> ConnectAsync(
+        string host, Identity identity, TrustStore hosts, string clientName, PinPrompt? askPin, string? expectedFingerprint = null, CancellationToken cancellationToken = default)
     {
         QuicSettings.EnsureSupported();
         var endPoint = await ResolveAsync(host, cancellationToken).ConfigureAwait(false);
@@ -63,7 +69,11 @@ public static class HostConnector
         ControlChannel? control = null;
         try
         {
-            var hostFingerprint = Identity.FingerprintOf(connection.RemoteCertificate ?? hostCertificate ?? throw new ControlProtocolException("The host presented no certificate."));
+            var presented = connection.RemoteCertificate ?? hostCertificate ?? throw new ControlProtocolException("The host presented no certificate.");
+            var hostFingerprint = Identity.FingerprintOf(presented);
+            if (expectedFingerprint is not null && !string.Equals(hostFingerprint, expectedFingerprint, StringComparison.OrdinalIgnoreCase))
+                throw new HostMismatchException(host);
+
             var known = hosts.TryGet(hostFingerprint, out _);
             control = new ControlChannel(await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false));
             await control.SendAsync(new Hello(ControlMessage.ProtocolVersion, clientName, RequestPairing: !known), cancellationToken).ConfigureAwait(false);
@@ -87,7 +97,7 @@ public static class HostConnector
                     if (!result.Paired)
                         throw new ControlProtocolException("The host rejected the pairing.");
 
-                    hosts.Add(hostFingerprint, result.HostName);
+                    hosts.Add(presented, result.HostName);
                     return new ClientConnection(connection, control, result.HostName, hostFingerprint, paired: true);
                 case ErrorMessage error:
                     throw new ControlProtocolException(error.Message);

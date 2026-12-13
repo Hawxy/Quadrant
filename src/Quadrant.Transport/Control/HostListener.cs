@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading.Channels;
 using Quadrant.Protocol;
 using Quadrant.Transport.Security;
@@ -12,13 +13,23 @@ public sealed record PairingAttempt(string ClientName, string Pin);
 
 /// <summary>
 /// Whether the host accepts new clients, and the client pairing now. Each attempt gets a PIN of its own, which the
-/// host shows only while that attempt runs.
+/// host shows only while that attempt runs. Pairing closes by itself after <see cref="Lifetime"/> and after
+/// <see cref="MaxFailures"/> failed attempts, so the PIN cannot be guessed by trying again and again.
 /// </summary>
 public sealed class PairingWindow
 {
+    /// <summary>How long pairing stays open, unless it was opened without a limit.</summary>
+    public static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
+
+    /// <summary>Failed attempts after which pairing closes until it is opened again.</summary>
+    public const int MaxFailures = 3;
+
     private readonly Lock _lock = new();
     private bool _open;
     private PairingAttempt? _attempt;
+    private int _failures;
+    private int _generation;
+    private Timer? _expiry;
 
     /// <summary>Raised when pairing opens or closes, and when an attempt starts or ends.</summary>
     public event Action? Changed;
@@ -41,9 +52,39 @@ public sealed class PairingWindow
         }
     }
 
-    public void Open() => SetOpen(true);
+    /// <summary>Opens pairing for <see cref="Lifetime"/>.</summary>
+    public void Open() => Open(Lifetime);
 
-    public void Close() => SetOpen(false);
+    /// <summary>Opens pairing for <paramref name="lifetime"/>, or until it is closed when null, with no failed attempts yet.</summary>
+    public void Open(TimeSpan? lifetime)
+    {
+        lock (_lock)
+        {
+            var generation = ++_generation;
+            _failures = 0;
+            _expiry?.Dispose();
+            _expiry = lifetime is { } after ? new Timer(_ => Expire(generation), null, after, Timeout.InfiniteTimeSpan) : null;
+            if (_open)
+                return;
+
+            _open = true;
+        }
+
+        Changed?.Invoke();
+    }
+
+    public void Close()
+    {
+        lock (_lock)
+        {
+            if (!_open)
+                return;
+
+            ShutUnderLock();
+        }
+
+        Changed?.Invoke();
+    }
 
     /// <summary>Starts an attempt with a new PIN; null when pairing is closed.</summary>
     internal int? Begin(string clientName)
@@ -61,25 +102,39 @@ public sealed class PairingWindow
         return pin;
     }
 
-    internal void End()
+    /// <summary>Ends the attempt; a failed one counts toward <see cref="MaxFailures"/>.</summary>
+    internal void End(bool paired)
     {
         lock (_lock)
+        {
             _attempt = null;
+            if (!paired && ++_failures >= MaxFailures && _open)
+                ShutUnderLock();
+        }
 
         Changed?.Invoke();
     }
 
-    private void SetOpen(bool open)
+    /// <summary>Closes pairing if it is still the opening that <paramref name="generation"/> started.</summary>
+    private void Expire(int generation)
     {
         lock (_lock)
         {
-            if (_open == open)
+            if (generation != _generation || !_open)
                 return;
 
-            _open = open;
+            ShutUnderLock();
         }
 
         Changed?.Invoke();
+    }
+
+    private void ShutUnderLock()
+    {
+        _open = false;
+        _generation++;
+        _expiry?.Dispose();
+        _expiry = null;
     }
 }
 
@@ -208,7 +263,7 @@ public sealed class HostListener : IAsyncDisposable
             var paired = false;
             if (hello.RequestPairing || !_options.Clients.TryGet(clientFingerprint, out _))
             {
-                await PairAsync(control, hello.ClientName, clientFingerprint, timeout).ConfigureAwait(false);
+                await PairAsync(control, hello.ClientName, certificate, clientFingerprint, timeout).ConfigureAwait(false);
                 paired = true;
             }
             else
@@ -230,7 +285,7 @@ public sealed class HostListener : IAsyncDisposable
     }
 
     /// <param name="timeout">Extended to <see cref="QuicSettings.PairingTimeout"/>, since a person reads the PIN off the host and types it into the client.</param>
-    private async Task PairAsync(ControlChannel control, string clientName, string clientFingerprint, CancellationTokenSource timeout)
+    private async Task PairAsync(ControlChannel control, string clientName, X509Certificate clientCertificate, string clientFingerprint, CancellationTokenSource timeout)
     {
         // One pairing at a time, so the host shows one PIN.
         if (!await _pairing.WaitAsync(0, timeout.Token).ConfigureAwait(false))
@@ -241,6 +296,7 @@ public sealed class HostListener : IAsyncDisposable
             if (_options.Pairing.Begin(clientName) is not { } pin)
                 throw new ControlProtocolException("This PC is not paired with the host, and pairing is turned off on the host.");
 
+            var paired = false;
             try
             {
                 timeout.CancelAfter(QuicSettings.PairingTimeout);
@@ -250,11 +306,12 @@ public sealed class HostListener : IAsyncDisposable
                 if (!ok)
                     throw new ControlProtocolException("Pairing failed: the PIN did not match.");
 
-                _options.Clients.Add(clientFingerprint, clientName);
+                _options.Clients.Add(clientCertificate, clientName);
+                paired = true;
             }
             finally
             {
-                _options.Pairing.End();
+                _options.Pairing.End(paired);
             }
         }
         finally
