@@ -16,8 +16,8 @@ public class ProtocolTests
             new PairCommit([1, 2, 3]),
             new PairResult(true, "host"),
             new MonitorList([new MonitorInfo("0:1", @"\\.\DISPLAY2", 1440, 2560, 143_999, false), new MonitorInfo("0:0", @"\\.\DISPLAY3", 3440, 1440, 280_000, true)]),
-            new StartStreams(["0:0", "0:1"], 60_000, 10, 1400),
-            new SessionStarted(47601, new byte[32], Enumerable.Repeat((byte)7, 32).ToArray()),
+            new StartStreams(["0:0", "0:1"], 60_000, 10, 1400, ShareClipboard: true),
+            new SessionStarted(47601, new byte[32], Enumerable.Repeat((byte)7, 32).ToArray(), ShareClipboard: true),
             new StreamStarted(3, "0:0", 3440, 1440, 280, 280_000, 30_000),
             new StreamStarted(4, "0:0", 2560, 1440, 280, 280_000, 30_000, ReplacesStream: 3),
             new StreamEnded(3, "mode change", Replaced: true),
@@ -56,6 +56,42 @@ public class ProtocolTests
         await Assert.That(list.Monitors[1]).IsEqualTo(((MonitorList)messages[5]).Monitors[1]);
         var match = (MatchDisplays)ControlMessage.Read(Serialize(messages[^2]));
         await Assert.That(match.Displays[1]).IsEqualTo(((MatchDisplays)messages[^2]).Displays[1]);
+    }
+
+    [Test]
+    public async Task A_clipboard_round_trips_and_keeps_its_fingerprint()
+    {
+        var content = new ClipboardContent(
+        [
+            new ClipboardItem(ClipboardContent.Text, "copied \u00e9\0"u8.ToArray()),
+            new ClipboardItem(ClipboardContent.Image, Enumerable.Range(0, 100_000).Select(i => (byte)i).ToArray()),
+            new ClipboardItem(ClipboardContent.Html, []),
+        ]);
+        using var stream = new MemoryStream();
+        await content.WriteAsync(stream, CancellationToken.None);
+        stream.Position = 0;
+        var read = await ClipboardContent.ReadAsync(stream, CancellationToken.None);
+
+        await Assert.That(string.Join(",", read.Items.Select(i => i.Format))).IsEqualTo(string.Join(",", content.Items.Select(i => i.Format)));
+        await Assert.That(read.Items[1].Data.AsSpan().SequenceEqual(content.Items[1].Data)).IsTrue();
+        await Assert.That(read.Fingerprint().AsSpan().SequenceEqual(content.Fingerprint())).IsTrue();
+        await Assert.That(new ClipboardContent([new ClipboardItem(ClipboardContent.Text, [1])]).Fingerprint().AsSpan().SequenceEqual(content.Fingerprint())).IsFalse();
+    }
+
+    [Test]
+    public async Task A_clipboard_larger_than_allowed_is_refused()
+    {
+        using var stream = new MemoryStream();
+        stream.WriteByte(1);
+        stream.Write([4, 0, .."Text"u8]);
+        stream.Write(BitConverter.GetBytes(ClipboardContent.MaxLength + 1));
+        stream.Position = 0;
+        await Assert.That(async () => await ClipboardContent.ReadAsync(stream, CancellationToken.None)).Throws<InvalidDataException>();
+
+        stream.SetLength(0);
+        stream.WriteByte((byte)(ClipboardContent.Formats.Count + 1));
+        stream.Position = 0;
+        await Assert.That(async () => await ClipboardContent.ReadAsync(stream, CancellationToken.None)).Throws<InvalidDataException>();
     }
 
     [Test]

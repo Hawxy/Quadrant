@@ -6,8 +6,8 @@ Phase 2 of the plan. The host agent's `serve` command waits for a client over QU
 
 | Project | Role |
 |---|---|
-| `Quadrant.Protocol` | Wire formats: media datagram headers, `FrameInfo`, feedback, recovery and status bodies, and the control messages with their codec. |
-| `Quadrant.Transport` | `ReedSolomon` (FEC), `PacketCipher` (AES-GCM), `VideoPacketizer` and `VideoReassembler`, the host and client media channels, `BitrateController`, `Identity`, `TrustStore` and `SecureDirectory`, `PinPairing`, `ControlChannel`, `HostListener` and `HostConnector`, `HostAdvertiser` and `HostBrowser` (local network discovery). |
+| `Quadrant.Protocol` | Wire formats: media datagram headers, `FrameInfo`, feedback, recovery and status bodies, the control messages with their codec, and `ClipboardContent`. |
+| `Quadrant.Transport` | `ReedSolomon` (FEC), `PacketCipher` (AES-GCM), `VideoPacketizer` and `VideoReassembler`, the host and client media channels, `BitrateController`, `Identity`, `TrustStore` and `SecureDirectory`, `PinPairing`, `ControlChannel`, `HostListener` and `HostConnector`, `ClipboardLink`, `HostAdvertiser` and `HostBrowser` (local network discovery). |
 | `Quadrant.Host.Agent` | `serve`: one client session at a time. Each selected monitor's `StreamPipeline` sends through a `VideoPacketizer` on its output thread. |
 | `tools/Quadrant.StreamClient` | Pairs, receives, prints per-stream statistics, writes IVF files, and can drop datagrams on purpose. |
 
@@ -15,7 +15,7 @@ The control listener runs in the agent. When the agent restarts (the service mov
 
 ## Connection and pairing
 
-QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control stream. Both sides present self-signed ECDSA P-256 certificates. Trust is a pinned SHA-256 fingerprint, not a certificate chain:
+QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control stream, and after authentication a unidirectional stream per clipboard (see [Clipboard](#clipboard)). The host refuses a connection whose first stream is not bidirectional. Both sides present self-signed ECDSA P-256 certificates. Trust is a pinned SHA-256 fingerprint, not a certificate chain:
 
 - The host keeps its paired clients' certificates in the `Quadrant Clients` certificate store. A client whose certificate is there gets `Welcome`.
 - The client keeps `hosts.txt`. It refuses a host it does not know, and then asks to pair (`Hello.RequestPairing`) even if the host already trusts it, because any host can say `Welcome`.
@@ -44,7 +44,7 @@ QUIC (TLS 1.3, ALPN `quadrant/1`) on UDP 47600 carries one bidirectional control
 
 ### Session
 
-After authentication the host sends `MonitorList`. On its first connection, the client may first send `MatchDisplays`, and the host answers with a new `MonitorList` and `DisplaysMatched` (see [displays.md](displays.md#matching-a-clients-monitors)). The client answers `StartStreams` with the monitor ids, its bitrate ceiling, FEC floor and datagram size. The host then sends `SessionStarted` with the media port (control port + 1) and two fresh AES-256 keys, one per direction. A `StreamStarted` per monitor follows. `Ping`/`Pong` on the control stream give the clock offset for latency figures, and `CursorShape`/`CursorState` carry the host's cursor.
+After authentication the host sends `MonitorList`. On its first connection, the client may first send `MatchDisplays`, and the host answers with a new `MonitorList` and `DisplaysMatched` (see [displays.md](displays.md#matching-a-clients-monitors)). The client answers `StartStreams` with the monitor ids, its bitrate ceiling, FEC floor, datagram size and whether it shares its clipboard. The host then sends `SessionStarted` with the media port (control port + 1), two fresh AES-256 keys, one per direction, and whether the clipboard is shared: only when both ends allow it. A `StreamStarted` per monitor follows. `Ping`/`Pong` on the control stream give the clock offset for latency figures, and `CursorShape`/`CursorState` carry the host's cursor.
 
 During the session the client can change its streams:
 
@@ -63,7 +63,18 @@ The host answers a replacement in order:
 
 A restart after a mode change works the same way, as do a monitor that comes back as another output and a GPU device loss. Problems that do not end the session, such as a monitor already streaming, come back as a `Notice`.
 
-Stream ids go round and come back only after the other 255 have been used, so a late datagram of an old stream does not reach a new one. A reused id carries on from its last datagram number instead of starting at zero, since the header is the AES-GCM nonce and must never repeat under the session's key. The protocol version is 3.
+Stream ids go round and come back only after the other 255 have been used, so a late datagram of an old stream does not reach a new one. A reused id carries on from its last datagram number instead of starting at zero, since the header is the AES-GCM nonce and must never repeat under the session's key. The protocol version is 5.
+
+### Clipboard
+
+When the session shares the clipboard, each end sends its clipboard whole over a unidirectional QUIC stream of its own (`ClipboardLink`), so a large image never holds up control messages. Each end may have 4 open at once.
+
+- **What is shared:** text, HTML, rich text, PNG and bitmaps (`CF_DIBV5`), up to 64 MiB together. Files and other formats are neither sent nor written, so a peer cannot put a file list on the clipboard.
+- **When the host sends:** whenever another program changes its clipboard.
+- **When the client sends:** when a stream window becomes active and the client's clipboard changed since it last sent, or when it changes while a stream window is active. So what was copied on this PC reaches the host only once the user switches to the host.
+- **No echoes.** Writing what the peer sent makes the receiving end's own window the clipboard's owner, which its listener ignores. Neither end sends a clipboard whose SHA-256 matches the last one it sent or took, which also stops a client and host on the same PC from bouncing one clipboard back and forth.
+- A newer clipboard aborts the transfer of an older one still on its way. A transfer that fails is skipped, except that the client sends its clipboard again once a dropped connection is back.
+- `serve --clipboard off` turns sharing off on the host, and the client's "Share the clipboard" setting on the client.
 
 ### Reconnecting
 
@@ -129,7 +140,7 @@ A frame's payload is a 24-byte `FrameInfo` (reference frame, or -1 for a key fra
 ## Running
 
 ```
-Quadrant.Host.Agent serve [--port 47600] [--pairing auto|on|off] [--discovery on|off] [--max-mbps 100] [--data DIR]
+Quadrant.Host.Agent serve [--port 47600] [--pairing auto|on|off] [--discovery on|off] [--clipboard on|off] [--max-mbps 100] [--data DIR]
 Quadrant.StreamClient connect <host[:port]> [--monitors all|0:0,...] [--mbps 100] [--fec 10] [--seconds N] [--out DIR] [--drop 0.03]
 Quadrant.StreamClient discover [--seconds N]
 Quadrant.StreamClient hosts

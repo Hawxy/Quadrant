@@ -5,6 +5,7 @@ using System.Security.Cryptography.X509Certificates;
 using Quadrant.Client.Views;
 using Quadrant.Display;
 using Quadrant.Gpu;
+using Quadrant.Input;
 using Quadrant.Protocol;
 using Quadrant.Transport.Control;
 using Quadrant.Transport.Media;
@@ -29,6 +30,12 @@ public sealed class RemoteSessionOptions
 
     /// <summary>Opens a window per stream and sends the keyboard and mouse; false only receives.</summary>
     public bool ShowWindows { get; set; } = true;
+
+    /// <summary>
+    /// Sends this PC's clipboard to the host when a stream window becomes active after it changed, and takes the
+    /// host's whenever it changes, if the host shares its clipboard too. Needs <see cref="ShowWindows"/>.
+    /// </summary>
+    public bool ShareClipboard { get; set; } = true;
 
     /// <summary>On connecting, asks the host to give its managed displays (dummy plugs) this PC's monitors' modes and arrangement.</summary>
     public bool MatchDisplays { get; set; }
@@ -76,6 +83,8 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     private readonly Dictionary<byte, string> _active = [];
     private readonly CursorCache _cursors = new();
     private readonly CancellationTokenSource _stop = new();
+    private readonly SharedClipboard? _clipboard;
+    private readonly ClipboardLink _clipboardLink = new();
     private ClientConnection _connection;
     private ClientMediaChannel? _media;
     private KeyboardRouter? _keyboard;
@@ -86,6 +95,12 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     private double _maxMbps;
     private long _lastPong;
 
+    /// <summary>The host shares its clipboard on the current connection.</summary>
+    private volatile bool _clipboardShared;
+
+    /// <summary>1 while this PC's clipboard holds something the host has not been sent.</summary>
+    private int _clipboardPending = 1;
+
     private RemoteSession(ClientConnection connection, RemoteSessionOptions options, Identity identity, IReadOnlyList<MonitorInfo> monitors, IReadOnlyList<ScreenMatchInfo> matches)
     {
         _connection = connection;
@@ -95,6 +110,8 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         _monitors = monitors;
         Matches = matches;
         Paired = connection.Paired;
+        if (options.ShareClipboard && options.ShowWindows)
+            _clipboard = OpenClipboard();
     }
 
     public string HostName => Connection.HostName;
@@ -256,13 +273,23 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     {
         using var connectionStop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var stop = connectionStop.Token;
-        var control = Connection.Control;
-        Task? pinger = null, watchdog = null;
+        var connection = Connection;
+        var control = connection.Control;
+        Task? pinger = null, watchdog = null, clipboard = null;
         try
         {
-            await control.SendAsync(new StartStreams(monitorIds, (uint)(_options.MaxMbps * 1000), _options.FecPercent, _options.MaxDatagram), stop).ConfigureAwait(false);
+            await control.SendAsync(
+                new StartStreams(monitorIds, (uint)(_options.MaxMbps * 1000), _options.FecPercent, _options.MaxDatagram, _clipboard is not null), stop).ConfigureAwait(false);
             var started = await control.ReceiveAsync<SessionStarted>(stop).ConfigureAwait(false);
             StartMedia(started);
+            if (started.ShareClipboard && _clipboard is not null)
+            {
+                _clipboardShared = true;
+                clipboard = _clipboardLink.ReceiveAsync(connection, TakeClipboardAsync, stop);
+                if (Views.Any(v => v.Window.IsActive))
+                    SendClipboard();
+            }
+
             Volatile.Write(ref _lastPong, 0);
             pinger = ClockSync.PingAsync(control, stop);
             watchdog = WatchHostAsync(connectionStop);
@@ -311,12 +338,16 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         }
         finally
         {
+            _clipboardShared = false;
             await connectionStop.CancelAsync().ConfigureAwait(false);
             if (pinger is not null)
                 await pinger.ConfigureAwait(false);
 
             if (watchdog is not null)
                 await watchdog.ConfigureAwait(false);
+
+            if (clipboard is not null)
+                await clipboard.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
@@ -577,6 +608,65 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         }
     }
 
+    private SharedClipboard? OpenClipboard()
+    {
+        try
+        {
+            var clipboard = new SharedClipboard();
+            clipboard.Changed += OnClipboardChanged;
+            return clipboard;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Another program changed this PC's clipboard; on the clipboard's thread.</summary>
+    private void OnClipboardChanged()
+    {
+        Volatile.Write(ref _clipboardPending, 1);
+        if (Views.Any(v => v.Window.IsActive))
+            SendClipboard();
+    }
+
+    /// <summary>Sends this PC's clipboard if the host has not been sent it yet.</summary>
+    private async void SendClipboard()
+    {
+        if (!_clipboardShared || _clipboard is not { } clipboard || Interlocked.Exchange(ref _clipboardPending, 0) == 0)
+            return;
+
+        try
+        {
+            // A clipboard the connection dropped goes again once it is back.
+            if (await clipboard.ReadAsync().ConfigureAwait(false) is { } content
+                && !await _clipboardLink.SendAsync(Connection, content, _stop.Token).ConfigureAwait(false)
+                && !_clipboardShared)
+                Volatile.Write(ref _clipboardPending, 1);
+        }
+        catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException)
+        {
+        }
+        catch (Exception e)
+        {
+            foreach (var view in Views)
+                view.ShowNotice($"This PC's clipboard could not be sent: {e.Message}");
+        }
+    }
+
+    private async Task TakeClipboardAsync(ClipboardContent content)
+    {
+        try
+        {
+            await _clipboard!.WriteAsync(content).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception)
+        {
+            foreach (var view in Views)
+                view.ShowNotice($"The host's clipboard could not be copied here: {e.Message}");
+        }
+    }
+
     private void ApplyCursor(CursorState state)
     {
         _cursor = state;
@@ -653,6 +743,8 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
 
     void IStreamViewHost.SendSecureAttention() => Send(new SecureAttention());
 
+    void IStreamViewHost.OnViewActivated() => SendClipboard();
+
     VideoReassembler.Counters? IStreamViewHost.Counters(byte stream) => _media?.Reassembler(stream)?.Total;
 
     public async ValueTask DisposeAsync()
@@ -675,6 +767,7 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
 
         _keyboard?.Dispose();
         _media?.Dispose();
+        _clipboard?.Dispose();
 
         // Tells the host the session is over, so it puts its screens back now rather than waiting for a reconnect.
         await Connection.Control.SendErrorAsync(_endReason ?? "Disconnected.").ConfigureAwait(false);

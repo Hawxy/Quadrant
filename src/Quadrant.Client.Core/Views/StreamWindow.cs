@@ -24,6 +24,9 @@ internal interface IStreamWindowEvents
 
     /// <summary>Ctrl+Alt+End, which stands in for Ctrl+Alt+Del as it does in Remote Desktop.</summary>
     void OnSecureAttentionRequested();
+
+    /// <summary>The window became the active window.</summary>
+    void OnActivated();
 }
 
 /// <summary>
@@ -101,6 +104,9 @@ internal sealed unsafe class StreamWindow
 
     /// <summary>Window thread.</summary>
     public bool IsFullScreen => _fullScreen;
+
+    /// <summary>The window is the active window; any thread.</summary>
+    public bool IsActive => Volatile.Read(ref _active);
 
     /// <summary>The mouse is captured now, or would be once the menu closes; window thread.</summary>
     public bool CapturesMouse => !Volatile.Read(ref _hostCursorVisible) != _invertCapture;
@@ -265,7 +271,7 @@ internal sealed unsafe class StreamWindow
                 UpdateClip();
                 return true;
             case PInvoke.WM_ACTIVATE:
-                _active = (wParam.Value & 0xFFFF) != PInvoke.WA_INACTIVE;
+                Volatile.Write(ref _active, (wParam.Value & 0xFFFF) != PInvoke.WA_INACTIVE);
                 if (!_active)
                 {
                     _input.ReleaseAll();
@@ -273,6 +279,9 @@ internal sealed unsafe class StreamWindow
                 }
 
                 UpdateCapture();
+                if (_active)
+                    _events.OnActivated();
+
                 return true;
             case PInvoke.WM_SETCURSOR when (lParam.Value & 0xFFFF) == PInvoke.HTCLIENT:
                 ApplyCursor();

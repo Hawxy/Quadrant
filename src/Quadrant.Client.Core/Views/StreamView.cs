@@ -41,6 +41,9 @@ internal interface IStreamViewHost
     /// <summary>Ctrl+Alt+Del on the host.</summary>
     void SendSecureAttention();
 
+    /// <summary>A window of the session became the active window; called on its window thread.</summary>
+    void OnViewActivated();
+
     VideoReassembler.Counters? Counters(byte stream);
 }
 
@@ -507,6 +510,8 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
     void IStreamWindowEvents.OnDisconnectRequested() => _host.OnDisconnectRequested();
 
     void IStreamWindowEvents.OnSecureAttentionRequested() => _host.SendSecureAttention();
+
+    void IStreamWindowEvents.OnActivated() => _host.OnViewActivated();
 
     /// <summary>Stops the render thread, which releases the swap chain, before the window goes. Only the first call does anything.</summary>
     public void Dispose()

@@ -29,6 +29,9 @@ internal sealed class ClientSettings
     /// <summary>Hosts with dummy plugs that Quadrant manages give them this PC's monitors' modes before streaming.</summary>
     public bool MatchMonitors { get; set; } = true;
 
+    /// <summary>Sessions share the clipboard with hosts that allow it.</summary>
+    public bool ShareClipboard { get; set; } = Defaults.ShareClipboard;
+
     public List<RecentHost> Hosts { get; set; } = [];
 
     /// <summary>This PC hosts: the shell starts the agent whenever it opens and finds the agent stopped.</summary>

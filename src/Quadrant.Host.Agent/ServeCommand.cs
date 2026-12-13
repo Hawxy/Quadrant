@@ -37,6 +37,9 @@ internal sealed class ServeOptions
     public PairingMode Pairing = PairingMode.Auto;
     public InputMode Input = InputMode.On;
     public bool Discovery = true;
+
+    /// <summary>Shares the clipboard with clients that ask to.</summary>
+    public bool Clipboard = true;
     public string HostName = Environment.MachineName;
     public double MaxMbps = 100;
     public double MinMbps = 2;
@@ -66,7 +69,7 @@ internal sealed class ServeOptions
 internal static class ServeCommand
 {
     private const string Usage =
-        "Options: --port N (control; media uses N+1) --data DIR --pairing auto|on|off --input on|off|log --discovery on|off --name NAME --max-mbps N (all streams) --min-mbps N --remove-device-after SECONDS (test) " +
+        "Options: --port N (control; media uses N+1) --data DIR --pairing auto|on|off --input on|off|log --clipboard on|off --discovery on|off --name NAME --max-mbps N (all streams) --min-mbps N --remove-device-after SECONDS (test) " +
         EncoderOptions.Usage + " " + AgentLifetime.Usage;
 
     public static int Execute(ReadOnlySpan<string> args)
@@ -307,6 +310,7 @@ internal static class ServeCommand
                 case "--remove-device-after": parsed.RemoveDeviceAfter = int.Parse(value, inv); return true;
                 case "--pairing" when Enum.TryParse<PairingMode>(value, ignoreCase: true, out var mode) && Enum.IsDefined(mode): parsed.Pairing = mode; return true;
                 case "--discovery" when value is "on" or "off": parsed.Discovery = value == "on"; return true;
+                case "--clipboard" when value is "on" or "off": parsed.Clipboard = value == "on"; return true;
                 case "--input" when Enum.TryParse<InputMode>(value, ignoreCase: true, out var input) && Enum.IsDefined(input): parsed.Input = input; return true;
                 default: return false;
             }

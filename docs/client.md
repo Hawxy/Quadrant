@@ -48,6 +48,10 @@ Each stream has a window thread and a render thread. The media receive thread co
 
 `Quadrant.Host.Agent serve --input log` prints the input instead of injecting it, for testing a client against the host's own desktop.
 
+## Clipboard
+
+Text and images copied on the host can be pasted on this PC at once. What this PC copied goes to the host when a stream window becomes active, so switching to the host and pasting works, while copies made locally stay here until then. `SharedClipboard` (in `Quadrant.Input`) watches the clipboard from a message-only window and reads and writes it on that window's thread. The formats, limits and protocol are in [transport.md](transport.md#clipboard). The "Share the clipboard" setting, on by default, applies from the next connection; a host started with `serve --clipboard off` does not share either way.
+
 ## Overlay
 
 Each stream window draws a small overlay over the picture, in the style of Parsec's.
@@ -120,7 +124,7 @@ The Connect page shows a card for each host this client has paired with, most re
   - An agent failure since the shell opened shows its last line; the logs are in `%ProgramData%\Quadrant\Logs`, which only administrators can read.
   - The shell asks Windows for the service's state and its pipe for the rest, off the window's thread once a second. Only the user at the console gets answers; in another session (Remote Desktop, a switched-away user) the page says so and the switch is disabled.
 - **Monitors.** The picker lists the host's monitors. Each chosen monitor opens in its own window.
-- **Settings.** The bitrate ceiling, the least FEC and the client's name are saved as they change. They live in `%LocalAppData%\Quadrant\Client\settings.json`, beside `identity.txt` and `hosts.txt`. The client's certificate is in the user's certificate store, its key in the TPM.
+- **Settings.** The bitrate ceiling, the least FEC, monitor matching, clipboard sharing and the client's name are saved as they change. They live in `%LocalAppData%\Quadrant\Client\settings.json`, beside `identity.txt` and `hosts.txt`. The client's certificate is in the user's certificate store, its key in the TPM.
 - **Forget** removes a host and its pairing, after asking.
 - **Updates.** A copy installed from a release checks GitHub for a newer one when it opens and every 4 hours, offers it in a bar over every page, and restarts into it, updating the service too (see [packaging.md](packaging.md)). Settings shows the version under About.
 
@@ -129,7 +133,7 @@ The Connect page shows a card for each host this client has paired with, most re
 The stream tool asks for the PIN on the console when a host needs pairing; `--seconds` counts from the connection.
 
 ```
-Quadrant.Host.Agent serve [--input on|off|log]
+Quadrant.Host.Agent serve [--input on|off|log] [--clipboard on|off]
 Quadrant.exe
 Quadrant.StreamClient connect <host[:port]> --view [--monitors all|ids] [--seconds N] [--drop 0.03]
 Quadrant.StreamClient discover [--seconds N]
@@ -178,3 +182,5 @@ Loopback on one machine (RTX 5070 Ti), with the host agent and the client tool b
 - Keep showing the last picture while a replaced stream's decoder starts, instead of black, and avoid the frames dropped meanwhile.
 - A submenu that fits on neither side of a narrow window overlaps its parent.
 - Graphs of the metrics over time, as Parsec has.
+- Copy files through the clipboard. Only text, HTML, rich text and images are shared.
+- Check the clipboard between two machines by hand, including the SYSTEM agent: text and images both ways, a large screenshot, and pasting into an elevated window on the host.

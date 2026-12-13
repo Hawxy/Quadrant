@@ -19,8 +19,12 @@ public static class QuicSettings
     /// <summary>How long the host waits for the PIN once it shows it.</summary>
     public static readonly TimeSpan PairingTimeout = TimeSpan.FromMinutes(2);
 
+    /// <summary>Transfers (<see cref="PeerConnection.OpenTransferAsync"/>) the peer may have open at once.</summary>
+    public const int MaxTransfers = 4;
+
     public static void Apply(QuicConnectionOptions options)
     {
+        options.MaxInboundUnidirectionalStreams = MaxTransfers;
         options.DefaultStreamErrorCode = 1;
         options.DefaultCloseErrorCode = 2;
         options.IdleTimeout = IdleTimeout;

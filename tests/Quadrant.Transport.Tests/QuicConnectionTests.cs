@@ -114,6 +114,56 @@ public class QuicConnectionTests
     }
 
     [Test]
+    public async Task Clipboards_travel_both_ways_and_are_not_sent_twice()
+    {
+        Skip.When(!QuicListener.IsSupported, "QUIC is not available.");
+        await using var host = await HostFixture.StartAsync(openPairing: false);
+        using var identity = Identity.CreateEphemeral("client");
+        host.Clients.Add(identity.Certificate, "c");
+        var hosts = new FileTrustStore(null);
+        hosts.Add(host.Identity.Certificate, "test host");
+        await using var client = await HostConnector.ConnectAsync(host.Address, identity, hosts, "c", askPin: null);
+        await using var accepted = await host.Listener.AcceptAsync();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var hostLink = new ClipboardLink();
+        var clientLink = new ClipboardLink();
+        var onHost = System.Threading.Channels.Channel.CreateUnbounded<ClipboardContent>();
+        var onClient = System.Threading.Channels.Channel.CreateUnbounded<ClipboardContent>();
+        var hostReceiving = hostLink.ReceiveAsync(accepted, c => onHost.Writer.WriteAsync(c).AsTask(), stop.Token);
+        var clientReceiving = clientLink.ReceiveAsync(client, c => onClient.Writer.WriteAsync(c).AsTask(), stop.Token);
+
+        // A large image the next copy overtakes, then the text that replaced it.
+        var image = Clipboard(ClipboardContent.Image, 20_000_000);
+        var text = Clipboard(ClipboardContent.Text, 64);
+        var sendingImage = clientLink.SendAsync(client, image, stop.Token);
+        await Assert.That(await clientLink.SendAsync(client, text, stop.Token)).IsTrue();
+        await sendingImage;
+        ClipboardContent last;
+        do
+            last = await onHost.Reader.ReadAsync(stop.Token);
+        while (last.Items[0].Format != ClipboardContent.Text);
+
+        await Assert.That(last.Items[0].Data.AsSpan().SequenceEqual(text.Items[0].Data)).IsTrue();
+        await Assert.That(await clientLink.SendAsync(client, text, stop.Token)).IsFalse();
+
+        // The host does not echo what it took, but sends what it copied.
+        await Assert.That(await hostLink.SendAsync(accepted, text, stop.Token)).IsFalse();
+        var html = Clipboard(ClipboardContent.Html, 1000);
+        await Assert.That(await hostLink.SendAsync(accepted, html, stop.Token)).IsTrue();
+        var received = await onClient.Reader.ReadAsync(stop.Token);
+        await Assert.That(received.Items[0].Data.AsSpan().SequenceEqual(html.Items[0].Data)).IsTrue();
+        await Assert.That(await clientLink.SendAsync(client, html, stop.Token)).IsFalse();
+
+        await stop.CancelAsync();
+        await Assert.That(async () => await hostReceiving).Throws<OperationCanceledException>();
+        await Assert.That(async () => await clientReceiving).Throws<OperationCanceledException>();
+    }
+
+    private static ClipboardContent Clipboard(string format, int length) =>
+        new([new ClipboardItem(format, [.. Enumerable.Range(0, length).Select(i => (byte)(i * 7))])]);
+
+    [Test]
     public async Task Canceling_the_pin_prompt_ends_the_attempt_on_the_host()
     {
         Skip.When(!QuicListener.IsSupported, "QUIC is not available.");

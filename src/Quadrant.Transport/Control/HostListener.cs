@@ -144,20 +144,12 @@ public sealed record HostListenerOptions(Identity Identity, TrustStore Clients, 
 }
 
 /// <summary>An authenticated client connection on the host; the control stream is past its handshake.</summary>
-public sealed class HostConnection(QuicConnection connection, ControlChannel control, string clientName, string clientFingerprint, bool paired) : IAsyncDisposable
+public sealed class HostConnection(QuicConnection connection, ControlChannel control, string clientName, string clientFingerprint, bool paired)
+    : PeerConnection(connection, control, paired)
 {
-    public ControlChannel Control { get; } = control;
-
     public string ClientName { get; } = clientName;
 
     public string ClientFingerprint { get; } = clientFingerprint;
-
-    /// <summary>True when this connection paired the client.</summary>
-    public bool Paired { get; } = paired;
-
-    public IPEndPoint RemoteEndPoint => connection.RemoteEndPoint;
-
-    public ValueTask DisposeAsync() => QuicSettings.CloseAsync(connection, Control);
 }
 
 /// <summary>
@@ -199,7 +191,6 @@ public sealed class HostListener : IAsyncDisposable
                 var connection = new QuicServerConnectionOptions
                 {
                     MaxInboundBidirectionalStreams = 1,
-                    MaxInboundUnidirectionalStreams = 0,
                     ServerAuthenticationOptions = new SslServerAuthenticationOptions
                     {
                         ApplicationProtocols = protocols,
@@ -251,6 +242,12 @@ public sealed class HostListener : IAsyncDisposable
         try
         {
             var stream = await connection.AcceptInboundStreamAsync(timeout.Token).ConfigureAwait(false);
+            if (stream.Type != QuicStreamType.Bidirectional)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+                throw new ControlProtocolException("The client's first stream must be its control stream.");
+            }
+
             control = new ControlChannel(stream);
             var hello = await control.ReceiveAsync<Hello>(timeout.Token).ConfigureAwait(false);
             if (hello.Version != ControlMessage.ProtocolVersion)

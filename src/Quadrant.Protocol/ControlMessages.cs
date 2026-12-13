@@ -33,7 +33,7 @@ public enum ControlType : ushort
 /// </summary>
 public abstract record ControlMessage
 {
-    public const ushort ProtocolVersion = 4;
+    public const ushort ProtocolVersion = 5;
 
     /// <summary>Upper bound on one message, so a peer cannot make the other side buffer without limit.</summary>
     public const int MaxLength = 64 * 1024;
@@ -62,7 +62,7 @@ public abstract record ControlMessage
             ControlType.PairResult => new PairResult(reader.ReadBool(), reader.ReadString()),
             ControlType.MonitorList => MonitorList.ReadFields(ref reader),
             ControlType.StartStreams => StartStreams.ReadFields(ref reader),
-            ControlType.SessionStarted => new SessionStarted(reader.ReadUInt16(), reader.ReadBytes(), reader.ReadBytes()),
+            ControlType.SessionStarted => new SessionStarted(reader.ReadUInt16(), reader.ReadBytes(), reader.ReadBytes(), reader.ReadBool()),
             ControlType.StreamStarted => new StreamStarted(
                 reader.ReadByte(), reader.ReadString(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(), (short)reader.ReadUInt16()),
             ControlType.StreamEnded => new StreamEnded(reader.ReadByte(), reader.ReadString(), reader.ReadBool()),
@@ -187,7 +187,8 @@ public sealed record MonitorList(IReadOnlyList<MonitorInfo> Monitors) : ControlM
 /// <param name="MaxBitrateKbps">Ceiling for the sum of all streams; the bitrate controller stays at or below it.</param>
 /// <param name="FecPercent">Parity shards as a percentage of data shards, at least one per block; 0 disables FEC.</param>
 /// <param name="MaxDatagram">Largest UDP payload the host may send.</param>
-public sealed record StartStreams(IReadOnlyList<string> MonitorIds, uint MaxBitrateKbps, byte FecPercent, ushort MaxDatagram) : ControlMessage
+/// <param name="ShareClipboard">The client shares its clipboard with the host and takes the host's.</param>
+public sealed record StartStreams(IReadOnlyList<string> MonitorIds, uint MaxBitrateKbps, byte FecPercent, ushort MaxDatagram, bool ShareClipboard) : ControlMessage
 {
     public override ControlType Type => ControlType.StartStreams;
 
@@ -200,6 +201,7 @@ public sealed record StartStreams(IReadOnlyList<string> MonitorIds, uint MaxBitr
         writer.WriteUInt32(MaxBitrateKbps);
         writer.WriteByte(FecPercent);
         writer.WriteUInt16(MaxDatagram);
+        writer.WriteBool(ShareClipboard);
     }
 
     internal static StartStreams ReadFields(ref ControlReader reader)
@@ -208,7 +210,7 @@ public sealed record StartStreams(IReadOnlyList<string> MonitorIds, uint MaxBitr
         for (var i = 0; i < ids.Length; i++)
             ids[i] = reader.ReadString();
 
-        return new StartStreams(ids, reader.ReadUInt32(), reader.ReadByte(), reader.ReadUInt16());
+        return new StartStreams(ids, reader.ReadUInt32(), reader.ReadByte(), reader.ReadUInt16(), reader.ReadBool());
     }
 }
 
@@ -286,7 +288,8 @@ public sealed record DisplaysMatched(IReadOnlyList<DisplayMatch> Matches) : Cont
 }
 
 /// <summary>Host to client: where to send media datagrams and the session's AES-256-GCM keys, one per direction.</summary>
-public sealed record SessionStarted(ushort MediaPort, byte[] HostToClientKey, byte[] ClientToHostKey) : ControlMessage
+/// <param name="ShareClipboard">Both ends share their clipboards, each sending its own over a unidirectional QUIC stream (<see cref="ClipboardContent"/>).</param>
+public sealed record SessionStarted(ushort MediaPort, byte[] HostToClientKey, byte[] ClientToHostKey, bool ShareClipboard) : ControlMessage
 {
     public override ControlType Type => ControlType.SessionStarted;
 
@@ -295,6 +298,7 @@ public sealed record SessionStarted(ushort MediaPort, byte[] HostToClientKey, by
         writer.WriteUInt16(MediaPort);
         writer.WriteBytes(HostToClientKey);
         writer.WriteBytes(ClientToHostKey);
+        writer.WriteBool(ShareClipboard);
     }
 }
 

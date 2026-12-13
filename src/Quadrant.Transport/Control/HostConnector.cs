@@ -9,20 +9,12 @@ using Quadrant.Transport.Security;
 namespace Quadrant.Transport.Control;
 
 /// <summary>A connection from the client to an authenticated host.</summary>
-public sealed class ClientConnection(QuicConnection connection, ControlChannel control, string hostName, string hostFingerprint, bool paired) : IAsyncDisposable
+public sealed class ClientConnection(QuicConnection connection, ControlChannel control, string hostName, string hostFingerprint, bool paired)
+    : PeerConnection(connection, control, paired)
 {
-    public ControlChannel Control { get; } = control;
-
     public string HostName { get; } = hostName;
 
     public string HostFingerprint { get; } = hostFingerprint;
-
-    /// <summary>True when this connection paired with the host.</summary>
-    public bool Paired { get; } = paired;
-
-    public IPEndPoint RemoteEndPoint => connection.RemoteEndPoint;
-
-    public ValueTask DisposeAsync() => QuicSettings.CloseAsync(connection, Control);
 }
 
 /// <summary>Asks the user for the PIN the host shows; null when they cancel.</summary>

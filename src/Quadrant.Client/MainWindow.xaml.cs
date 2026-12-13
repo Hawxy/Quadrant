@@ -81,6 +81,7 @@ public sealed partial class MainWindow : Window
         FecBox.Value = _settings.FecPercent;
         NameBox.Text = _settings.ClientName;
         MatchSwitch.IsOn = _settings.MatchMonitors;
+        ClipboardSwitch.IsOn = _settings.ShareClipboard;
         HostsRepeater.ItemsSource = _hosts;
         _statsTimer = DispatcherQueue.CreateTimer();
         _statsTimer.Interval = TimeSpan.FromSeconds(1);
@@ -423,6 +424,15 @@ public sealed partial class MainWindow : Window
             return;
 
         _settings.MatchMonitors = MatchSwitch.IsOn;
+        _settings.Save();
+    }
+
+    private void OnClipboardToggled(object sender, RoutedEventArgs e)
+    {
+        if (!_ready)
+            return;
+
+        _settings.ShareClipboard = ClipboardSwitch.IsOn;
         _settings.Save();
     }
 
@@ -1046,6 +1056,7 @@ public sealed partial class MainWindow : Window
         MaxMbps = _settings.MaxMbps,
         FecPercent = _settings.FecPercent,
         MatchDisplays = _settings.MatchMonitors,
+        ShareClipboard = _settings.ShareClipboard,
     };
 
     private void SaveSettings()

@@ -294,6 +294,12 @@
                             HeaderIcon="{ui:FontIcon Glyph=&#xE7F8;}">
                             <ToggleSwitch x:Name="MatchSwitch" AutomationProperties.Name="Match my monitors on the host" OffContent="Off" OnContent="On" Toggled="OnMatchToggled" />
                         </toolkit:SettingsCard>
+                        <toolkit:SettingsCard
+                            Description="Text and images copied on the host can be pasted here. What this PC copied goes to the host when you switch to a stream window."
+                            Header="Share the clipboard"
+                            HeaderIcon="{ui:FontIcon Glyph=&#xE77F;}">
+                            <ToggleSwitch x:Name="ClipboardSwitch" AutomationProperties.Name="Share the clipboard" OffContent="Off" OnContent="On" Toggled="OnClipboardToggled" />
+                        </toolkit:SettingsCard>
 
                         <TextBlock Style="{StaticResource SectionHeaderStyle}" Text="This PC" />
                         <toolkit:SettingsCard Header="Name" Description="How hosts list this PC, and the name a host shows when this PC pairs." HeaderIcon="{ui:FontIcon Glyph=&#xE8AC;}">

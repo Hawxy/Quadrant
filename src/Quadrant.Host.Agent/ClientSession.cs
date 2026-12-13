@@ -42,6 +42,7 @@ internal sealed class ClientSession(
     private IReadOnlyList<AgentMonitor> _monitors = [];
     private HostMediaChannel? _channel;
     private InputInjector? _input;
+    private SharedClipboard? _clipboard;
     private BitrateController? _controller;
     private int _maxDatagram;
     private int _nextStreamId;
@@ -89,9 +90,12 @@ internal sealed class ClientSession(
                 InputMode.Log => InputInjector.Logging(this, Console.Out),
                 _ => null,
             };
+            if (start.ShareClipboard && options.Clipboard)
+                _clipboard = OpenClipboard();
+
             _channel = new HostMediaChannel(media, hostToClient, clientToHost, this);
             _channel.Start();
-            await control.SendAsync(new SessionStarted((ushort)media.Port, hostToClient, clientToHost), session.Token);
+            await control.SendAsync(new SessionStarted((ushort)media.Port, hostToClient, clientToHost, _clipboard is not null), session.Token);
             if (!await Within(_channel.ClientKnown, MediaTimeout, session.Token))
                 throw new ControlProtocolException($"No media datagrams arrived from the client within {MediaTimeout.TotalSeconds:F0} s; check that the host's firewall allows UDP port {media.Port}.");
 
@@ -116,15 +120,15 @@ internal sealed class ClientSession(
             foreach (var stream in streams)
                 await StartWhenAcknowledgedAsync(stream, session.Token);
 
-            var controlLoop = ControlLoopAsync(session.Token);
-            var requestLoop = RequestLoopAsync(session.Token);
-            var superviseLoop = SuperviseAsync(session.Token);
-            var cursorLoop = CursorLoopAsync(session.Token);
-            var ended = await Task.WhenAny(controlLoop, requestLoop, superviseLoop, cursorLoop);
+            List<Task> loops = [ControlLoopAsync(session.Token), RequestLoopAsync(session.Token), SuperviseAsync(session.Token), CursorLoopAsync(session.Token)];
+            if (_clipboard is not null)
+                loops.Add(ShareClipboardAsync(_clipboard, session.Token));
+
+            var ended = await Task.WhenAny(loops);
             await session.CancelAsync();
 
             // Every loop must finish before the streams are torn down; the first to end says why.
-            await Task.WhenAll(controlLoop, requestLoop, superviseLoop, cursorLoop).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(loops).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             await ended;
         }
         catch (Exception e) when (e is ControlProtocolException or InvalidDataException)
@@ -163,6 +167,7 @@ internal sealed class ClientSession(
             }
 
             _channel?.Dispose();
+            _clipboard?.Dispose();
             _input?.ReleaseAll();
             _input?.Dispose();
             _streamsLock.Dispose();
@@ -707,6 +712,63 @@ internal sealed class ClientSession(
         cancellationToken,
         TaskCreationOptions.LongRunning,
         TaskScheduler.Default);
+
+    private SharedClipboard? OpenClipboard()
+    {
+        try
+        {
+            return new SharedClipboard();
+        }
+        catch (System.ComponentModel.Win32Exception e)
+        {
+            Console.WriteLine($"Session with {Who}: the clipboard is not shared: {e.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Sends the host's clipboard to the client whenever another program changes it, and puts the client's on it.</summary>
+    private async Task ShareClipboardAsync(SharedClipboard clipboard, CancellationToken cancellationToken)
+    {
+        var link = new ClipboardLink();
+        clipboard.Changed += OnChanged;
+        try
+        {
+            await link.ReceiveAsync(connection, TakeAsync, cancellationToken);
+        }
+        finally
+        {
+            clipboard.Changed -= OnChanged;
+        }
+
+        async void OnChanged()
+        {
+            try
+            {
+                if (await clipboard.ReadAsync() is { } content)
+                    await link.SendAsync(connection, content, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception e)
+            {
+                // Raised from the clipboard's window, which an exception must not reach.
+                Console.WriteLine($"Session with {Who}: the host's clipboard could not be sent: {e.Message}");
+            }
+        }
+
+        async Task TakeAsync(ClipboardContent content)
+        {
+            try
+            {
+                await clipboard.WriteAsync(content);
+            }
+            catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine($"Session with {Who}: the client's clipboard could not be put on the host's: {e.Message}");
+            }
+        }
+    }
 
     public void OnInput(ReadOnlySpan<byte> body) => _input?.Apply(body);
 
