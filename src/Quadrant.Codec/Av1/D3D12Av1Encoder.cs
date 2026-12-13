@@ -167,7 +167,7 @@ public sealed unsafe class D3D12Av1Encoder : IDisposable
         _listPosition = new int[_dpb.Length];
         for (var i = 0; i < _slots.Length; i++)
             _slots[i] = new RefSlot { FrameNumber = -1, Texture = -1 };
-        _videoDevice = (ID3D12VideoDevice3)device;
+        _videoDevice = ComInterop.As<ID3D12VideoDevice3>(device) ?? throw new NotSupportedException("This adapter has no D3D12 video encoding.");
         _caps = Av1EncoderCapabilities.Probe(_videoDevice);
         if (!_caps.MainProfileSupported || !_caps.Nv12Input)
             throw new NotSupportedException("This adapter cannot encode AV1 Main profile from NV12.");

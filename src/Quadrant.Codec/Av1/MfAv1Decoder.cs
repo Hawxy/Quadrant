@@ -49,8 +49,7 @@ public sealed unsafe class MfAv1Decoder : IDisposable
                 transformAttributes.Object.SetUINT32(Constants.MF_LOW_LATENCY, 1).ThrowOnError();
             }
 
-            if (transform is ICodecAPI codecApi)
-                codecApi.SetValue(Constants.CODECAPI_AVLowLatencyMode, BoolVariant(true));
+            _transform.As<ICodecAPI>()?.Object.SetValue(Constants.CODECAPI_AVLowLatencyMode, BoolVariant(true));
 
             Functions.MFCreateDXGIDeviceManager(out var resetToken, out var manager).ThrowOnError();
             _deviceManager = new ComObject<IMFDXGIDeviceManager>(manager);

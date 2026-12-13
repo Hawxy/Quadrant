@@ -1,4 +1,5 @@
 using DirectN;
+using DirectN.Extensions.Com;
 using Quadrant.Codec.Av1;
 using Quadrant.Gpu;
 
@@ -61,7 +62,7 @@ internal static class Program
             ? $"  D3D12 runtime: Agility SDK {D3D12Device.AgilitySdkVersion}"
             : $"  D3D12 runtime: OS inbox (Agility SDK {D3D12Device.AgilitySdkVersion} failed: {created.AgilityResult})");
 
-        if (device.Object is not ID3D12VideoDevice video)
+        if (device.As<ID3D12VideoDevice>()?.Object is not { } video)
         {
             Console.WriteLine("  Video device: not supported");
             return false;

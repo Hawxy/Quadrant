@@ -25,7 +25,7 @@ public static unsafe class D3D12DebugMessages
                     continue;
 
                 var message = (D3D12_MESSAGE*)buffer;
-                var text = Encoding.UTF8.GetString((byte*)message->pDescription, (int)message->DescriptionByteLength).TrimEnd('\0');
+                var text = Encoding.UTF8.GetString((byte*)message->pDescription.Value,(int)message->DescriptionByteLength).TrimEnd('\0');
                 messages.Add($"{message->Severity.ToString().Replace("D3D12_MESSAGE_SEVERITY_", "", StringComparison.Ordinal)}: {text}");
             }
             finally

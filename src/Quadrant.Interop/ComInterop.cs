@@ -10,6 +10,9 @@ public static unsafe class ComInterop
     public static nint InterfacePointer<T>(IComObject<T> obj) =>
         ComObject.ToComInstanceOfTypeNoAddRef<T>(obj.Object) is var pointer and not 0 ? pointer : throw new InvalidOperationException($"Object does not implement {typeof(T).Name}.");
 
+    /// <summary>The <typeparamref name="T"/> interface of a COM object, which its wrapper gets through QueryInterface; null when it has none.</summary>
+    public static T? As<T>(object obj) where T : class => obj as T;
+
     /// <summary>IUnknown::QueryInterface through the vtable, for per-frame code that must not allocate a wrapper.</summary>
     public static DirectN.HRESULT QueryInterface(nint unknown, in Guid iid, out nint result)
     {

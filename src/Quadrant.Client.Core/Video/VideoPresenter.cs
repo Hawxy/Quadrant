@@ -53,10 +53,9 @@ public sealed unsafe class VideoPresenter : IDisposable
         {
             _device.Object.GetImmediateContext(out var context);
             _context = new ComObject<ID3D11DeviceContext>(context);
-            _videoDevice = (ID3D11VideoDevice)_device.Object;
-            _videoContext = (ID3D11VideoContext)_context.Object;
-            if (_device.Object is IDXGIDevice1 dxgiDevice)
-                dxgiDevice.SetMaximumFrameLatency(1);
+            _videoDevice = _device.As<ID3D11VideoDevice>(throwOnError: true)!.Object;
+            _videoContext = _context.As<ID3D11VideoContext>(throwOnError: true)!.Object;
+            _device.As<IDXGIDevice1>()?.Object.SetMaximumFrameLatency(1);
 
             Functions.CreateDXGIFactory2(0, typeof(IDXGIFactory5).GUID, out var factoryPtr).ThrowOnError();
             using var factory = ComInterop.Wrap<IDXGIFactory5>(factoryPtr);
@@ -193,7 +192,7 @@ public sealed unsafe class VideoPresenter : IDisposable
         {
             Functions.D2D1CreateFactory(D2D1_FACTORY_TYPE.D2D1_FACTORY_TYPE_SINGLE_THREADED, typeof(ID2D1Factory1).GUID, 0, out var factoryPtr).ThrowOnError();
             using var factory = ComInterop.Wrap<ID2D1Factory1>(factoryPtr);
-            factory.Object.CreateDevice((IDXGIDevice)_device.Object, out var device).ThrowOnError();
+            factory.Object.CreateDevice(_device.As<IDXGIDevice>(throwOnError: true)!.Object, out var device).ThrowOnError();
             using var d2dDevice = new ComObject<ID2D1Device>(device);
             d2dDevice.Object.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS.D2D1_DEVICE_CONTEXT_OPTIONS_NONE, out var context).ThrowOnError();
             _d2dContext = new ComObject<ID2D1DeviceContext>(context);

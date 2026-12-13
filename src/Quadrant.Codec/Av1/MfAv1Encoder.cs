@@ -89,8 +89,8 @@ public sealed unsafe class MfAv1Encoder : IDisposable
                 transformAttributes.Object.SetUINT32(Constants.MF_LOW_LATENCY, 1);
             }
 
-            _events = (IMFMediaEventGenerator)transform;
-            _codecApi = transform as ICodecAPI;
+            _events = _transform.As<IMFMediaEventGenerator>(throwOnError: true)!.Object;
+            _codecApi = _transform.As<ICodecAPI>()?.Object;
 
             Functions.MFCreateDXGIDeviceManager(out var resetToken, out var manager).ThrowOnError();
             _deviceManager = new ComObject<IMFDXGIDeviceManager>(manager);

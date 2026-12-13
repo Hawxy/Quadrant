@@ -25,8 +25,7 @@ public static unsafe class D3D11Device
             0).ThrowOnError();
 
         var device = ComInterop.Wrap<ID3D11Device>(devicePtr);
-        if (device.Object is ID3D10Multithread multithread)
-            multithread.SetMultithreadProtected(true);
+        device.As<ID3D10Multithread>()?.Object.SetMultithreadProtected(true);
 
         return device;
     }

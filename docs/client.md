@@ -153,7 +153,7 @@ Loopback on one machine (RTX 5070 Ti), with the host agent and the client tool b
 
 ## Findings
 
-1. **The Windows App SDK 2.x package brings in AI and ML components**, including ONNX Runtime. The shell references only the WinUI and runtime component packages. `Microsoft.WindowsAppSDK.InteractiveExperiences` is pinned to 2.1.9, because WinUI 2.3.9 asks for 2.1.8, which nuget.org does not have (NU1603, an error with warnings as errors).
+1. **The Windows App SDK 2.x package brings in AI and ML components**, including ONNX Runtime. The shell references only the WinUI and runtime component packages. `Microsoft.WindowsAppSDK.InteractiveExperiences` is referenced directly at WinUI's version, since a version WinUI asks for that nuget.org lacks fails the restore (NU1603, an error with warnings as errors).
 2. **CsWin32 cannot generate `SetWindowLongPtr` for an AnyCPU build**, since it is a macro over a 64-bit export. `NativeWindow` declares it directly; Quadrant is 64-bit only.
 3. **View statistics went stale while a monitor was idle**, because they were published only when a frame arrived. The render thread now publishes every second regardless.
 4. **Destroying a window before its swap chain froze the remaining full-screen window for 5 seconds.** The window used to destroy itself on close while its render thread was still presenting into it. Closing now stops the render thread, which releases the swap chain, before the window is destroyed.
