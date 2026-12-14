@@ -92,6 +92,9 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     private CursorState _cursor = new(0, true);
     private IReadOnlyList<MonitorInfo> _monitors;
     private string? _endReason;
+
+    /// <summary>A notice that came before any window opened.</summary>
+    private string? _heldNotice;
     private double _maxMbps;
     private long _lastPong;
 
@@ -280,7 +283,7 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
         {
             await control.SendAsync(
                 new StartStreams(monitorIds, (uint)(_options.MaxMbps * 1000), _options.FecPercent, _options.MaxDatagram, _clipboard is not null), stop).ConfigureAwait(false);
-            var started = await control.ReceiveAsync<SessionStarted>(stop).ConfigureAwait(false);
+            var started = await AwaitSessionStartedAsync(control, list => Volatile.Write(ref _monitors, list.Monitors), ShowNotice, stop).ConfigureAwait(false);
             StartMedia(started);
             if (started.ShareClipboard && _clipboard is not null)
             {
@@ -309,9 +312,7 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
                         Volatile.Write(ref _monitors, list.Monitors);
                         break;
                     case Notice notice:
-                        foreach (var view in Views)
-                            view.ShowNotice(notice.Message);
-
+                        ShowNotice(notice.Message);
                         break;
                     case Pong pong:
                         Volatile.Write(ref _lastPong, Stopwatch.GetTimestamp());
@@ -349,6 +350,47 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
             if (clipboard is not null)
                 await clipboard.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
+    }
+
+    /// <summary>
+    /// Waits for the host's <see cref="SessionStarted"/>. A host that arranges its screens for the session lists its
+    /// monitors again first, or sends a <see cref="Notice"/> when it could not arrange them.
+    /// </summary>
+    internal static async Task<SessionStarted> AwaitSessionStartedAsync(
+        ControlChannel control, Action<MonitorList> listed, Action<string> noticed, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            switch (await control.ReceiveAsync(cancellationToken).ConfigureAwait(false))
+            {
+                case SessionStarted started:
+                    return started;
+                case MonitorList list:
+                    listed(list);
+                    break;
+                case Notice notice:
+                    noticed(notice.Message);
+                    break;
+                case ErrorMessage error:
+                    throw new ControlProtocolException(error.Message);
+                case var other:
+                    throw new ControlProtocolException($"Expected SessionStarted but received {other.Type}.");
+            }
+        }
+    }
+
+    /// <summary>Shows a notice in every window, or in the first to open when there is none yet.</summary>
+    private void ShowNotice(string message)
+    {
+        var views = Views;
+        if (views.Count == 0)
+        {
+            Volatile.Write(ref _heldNotice, message);
+            return;
+        }
+
+        foreach (var view in views)
+            view.ShowNotice(message);
     }
 
     /// <summary>
@@ -529,6 +571,8 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
                 _keyboard!.Add(view.Window);
                 var cursor = _cursor;
                 view.SetHostCursor(_cursors.Get(cursor.Id), cursor.Visible);
+                if (Interlocked.Exchange(ref _heldNotice, null) is { } held)
+                    view.ShowNotice(held);
             }
 
             sinks.Add(view.SinkFor(started.StreamId));
