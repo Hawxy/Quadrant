@@ -7,7 +7,13 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: windows-latest
+    # Each architecture builds and tests natively: Arm64 Windows behaves differently in places (the mDNS callbacks
+    # in HostBrowser), which an x64 run cannot catch.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 

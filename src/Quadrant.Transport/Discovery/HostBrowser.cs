@@ -192,6 +192,11 @@ public sealed unsafe class HostBrowser : IDisposable
     /// call finished or cancelled; until then the operation keeps the browser alive, and callbacks after
     /// <see cref="Dispose"/> are ignored.
     /// </summary>
+    /// <remarks>
+    /// Windows may make the final callback on the calling thread, before <c>DnsServiceResolve</c> or
+    /// <c>DnsServiceBrowseCancel</c> returns (it does on Arm64), and that call still uses the memory afterwards. So
+    /// the memory has two owners, the call and the final callback, and is freed when both have let go.
+    /// </remarks>
     private sealed class Operation
     {
         internal static int Pending;
@@ -202,6 +207,7 @@ public sealed unsafe class HostBrowser : IDisposable
         private readonly DNS_SERVICE_CANCEL* _cancel;
         private void* _request;
         private GCHandle _handle;
+        private int _owners = 2;
 
         private Operation(HostBrowser browser, string name)
         {
@@ -241,16 +247,30 @@ public sealed unsafe class HostBrowser : IDisposable
             request->pQueryContext = (void*)GCHandle.ToIntPtr(operation._handle);
             operation._request = request;
             if (PInvoke.DnsServiceResolve(request, operation._cancel) == ServiceDiscovery.RequestPending)
+            {
+                operation.Release();
                 return true;
+            }
 
             operation.Free();
             return false;
         }
 
-        /// <summary>Stops the browse; Windows then calls back once more with ERROR_CANCELLED, which frees it.</summary>
+        /// <summary>
+        /// Stops the browse; Windows then calls back once more with ERROR_CANCELLED. The memory is freed once both
+        /// this call and that callback are done, in whichever order they finish.
+        /// </summary>
         public void CancelBrowse()
         {
             if (PInvoke.DnsServiceBrowseCancel(_cancel) != 0)
+                Release(); // No callback will come.
+
+            Release();
+        }
+
+        private void Release()
+        {
+            if (Interlocked.Decrement(ref _owners) == 0)
                 Free();
         }
 
@@ -278,7 +298,7 @@ public sealed unsafe class HostBrowser : IDisposable
                     PInvoke.DnsFree(records, DNS_FREE_TYPE.DnsFreeRecordList);
 
                 if (status == ErrorCancelled)
-                    operation.Free();
+                    operation.Release();
             }
         }
 
@@ -295,7 +315,7 @@ public sealed unsafe class HostBrowser : IDisposable
                 if (instance is not null)
                     PInvoke.DnsServiceFreeInstance(instance);
 
-                operation.Free();
+                operation.Release();
             }
         }
     }
