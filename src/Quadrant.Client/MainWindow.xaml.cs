@@ -69,6 +69,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
+        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "Quadrant.ico"));
         var scale = Win32.Scale(Win32Interop.GetWindowFromWindowId(AppWindow.Id));
         AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(1100 * scale), (int)(760 * scale)));
         if (AppWindow.Presenter is OverlappedPresenter presenter)

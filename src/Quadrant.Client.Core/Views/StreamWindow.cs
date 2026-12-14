@@ -45,6 +45,9 @@ internal sealed unsafe class StreamWindow
     private const uint AppMenuKey = PInvoke.WM_APP + 4;
     private const string ClassName = "QuadrantStream";
 
+    /// <summary>The resource id the .NET SDK gives an exe's ApplicationIcon.</summary>
+    private const int AppIconId = 32512;
+
     private static readonly Lock s_classLock = new();
     private static readonly HCURSOR s_arrow = PInvoke.LoadCursor(HINSTANCE.Null, PInvoke.IDC_ARROW);
     private static int s_classUsers;
@@ -569,6 +572,7 @@ internal sealed unsafe class StreamWindow
                     style = WNDCLASS_STYLES.CS_HREDRAW | WNDCLASS_STYLES.CS_VREDRAW,
                     lpfnWndProc = &WindowProc,
                     hInstance = PInvoke.GetModuleHandle((PCWSTR)null),
+                    hIcon = PInvoke.LoadIcon(PInvoke.GetModuleHandle((PCWSTR)null), (char*)AppIconId),
                     lpszClassName = name,
                 };
                 if (PInvoke.RegisterClassEx(&windowClass) == 0)

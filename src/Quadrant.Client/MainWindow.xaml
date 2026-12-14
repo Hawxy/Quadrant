@@ -18,7 +18,11 @@
 
         <TitleBar x:Name="AppTitleBar" Title="Quadrant" IsBackButtonVisible="False" IsPaneToggleButtonVisible="True" PaneToggleRequested="OnPaneToggleRequested">
             <TitleBar.IconSource>
-                <FontIconSource Glyph="&#xE7F4;" />
+                <ImageIconSource>
+                    <ImageIconSource.ImageSource>
+                        <BitmapImage DecodePixelType="Logical" DecodePixelWidth="16" UriSource="ms-appx:///Assets/Quadrant.png" />
+                    </ImageIconSource.ImageSource>
+                </ImageIconSource>
             </TitleBar.IconSource>
         </TitleBar>
 
@@ -328,7 +332,14 @@
                         </toolkit:SettingsExpander>
 
                         <TextBlock Style="{StaticResource SectionHeaderStyle}" Text="About" />
-                        <toolkit:SettingsCard x:Name="UpdateCard" HeaderIcon="{ui:FontIcon Glyph=&#xE895;}">
+                        <toolkit:SettingsCard x:Name="UpdateCard">
+                            <toolkit:SettingsCard.HeaderIcon>
+                                <ImageIcon>
+                                    <ImageIcon.Source>
+                                        <BitmapImage DecodePixelType="Logical" DecodePixelWidth="20" UriSource="ms-appx:///Assets/Quadrant.png" />
+                                    </ImageIcon.Source>
+                                </ImageIcon>
+                            </toolkit:SettingsCard.HeaderIcon>
                             <StackPanel Orientation="Horizontal" Spacing="12">
                                 <Button x:Name="CheckUpdatesButton" Click="OnCheckUpdatesClick" Content="Check for updates" />
                                 <Button x:Name="InstallUpdateButton" Click="OnInstallUpdateClick" Content="Update and restart" Style="{ThemeResource AccentButtonStyle}" Visibility="Collapsed" />

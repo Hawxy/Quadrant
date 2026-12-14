@@ -5,6 +5,7 @@
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>$(QuadrantIcon)</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Quadrant.Display\Quadrant.Display.csproj" />

@@ -16,6 +16,7 @@ ClientToScreen
 ClipCursor
 SetCursor
 LoadCursor
+LoadIcon
 SetCapture
 ReleaseCapture
 GetForegroundWindow

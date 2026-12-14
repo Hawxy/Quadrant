@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Quadrant's logo: four screens, one of them a quadrant. eng/Logo.cs renders it into Quadrant.ico and Quadrant.png;
+       it reads paths with a "d" and a fill (a colour or a linear gradient), and nothing else. -->
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22406E" />
+      <stop offset="1" stop-color="#0B1628" />
+    </linearGradient>
+    <linearGradient id="quadrant" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#22D3EE" />
+      <stop offset="1" stop-color="#818CF8" />
+    </linearGradient>
+  </defs>
+  <path fill="url(#background)" d="M56,0 H200 A56,56 0 0 1 256,56 V200 A56,56 0 0 1 200,256 H56 A56,56 0 0 1 0,200 V56 A56,56 0 0 1 56,0 Z" />
+  <path fill="#E2E8F0" d="M58,44 H106 A14,14 0 0 1 120,58 V106 A14,14 0 0 1 106,120 H58 A14,14 0 0 1 44,106 V58 A14,14 0 0 1 58,44 Z" />
+  <path fill="#E2E8F0" d="M58,136 H106 A14,14 0 0 1 120,150 V198 A14,14 0 0 1 106,212 H58 A14,14 0 0 1 44,198 V150 A14,14 0 0 1 58,136 Z" />
+  <path fill="#E2E8F0" d="M150,136 H198 A14,14 0 0 1 212,150 V198 A14,14 0 0 1 198,212 H150 A14,14 0 0 1 136,198 V150 A14,14 0 0 1 150,136 Z" />
+  <path fill="url(#quadrant)" d="M136,120 V44 A76,76 0 0 1 212,120 Z" />
+</svg>

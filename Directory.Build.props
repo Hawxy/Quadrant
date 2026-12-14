@@ -14,5 +14,7 @@
     <Version>0.1.0</Version>
     <Authors>Quadrant contributors</Authors>
     <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
+    <!-- Rendered from assets/Quadrant.svg by eng/Logo.cs. -->
+    <QuadrantIcon>$(MSBuildThisFileDirectory)assets\Quadrant.ico</QuadrantIcon>
   </PropertyGroup>
 </Project>

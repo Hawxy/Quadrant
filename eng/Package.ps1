@@ -49,5 +49,5 @@ Remove-Item $symbolsZip -ErrorAction SilentlyContinue
 dotnet tool restore
 if ($LASTEXITCODE) { throw "dotnet tool restore failed with exit code $LASTEXITCODE." }
 dotnet vpk pack --packId QuadrantApp --packVersion $Version --packDir $publish --mainExe Quadrant.exe `
-    --packTitle Quadrant --packAuthors 'Quadrant contributors' --runtime $Runtime --channel $Runtime --outputDir $releases
+    --packTitle Quadrant --packAuthors 'Quadrant contributors' --icon (Join-Path $root 'assets\Quadrant.ico') --runtime $Runtime --channel $Runtime --outputDir $releases
 if ($LASTEXITCODE) { throw "vpk pack failed with exit code $LASTEXITCODE." }

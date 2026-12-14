@@ -4,6 +4,7 @@
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>$(QuadrantIcon)</ApplicationIcon>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <RuntimeIdentifier Condition="$(NETCoreSdkPortableRuntimeIdentifier.EndsWith('-arm64'))">win-arm64</RuntimeIdentifier>
     <AssemblyName>Quadrant</AssemblyName>
@@ -23,6 +24,7 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" />
     <PackageReference Include="Velopack" />
+    <Content Include="..\..\assets\Quadrant.ico;..\..\assets\Quadrant.png" Link="Assets\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ProjectReference Include="..\Quadrant.Client.Core\Quadrant.Client.Core.csproj" />
     <ProjectReference Include="..\Quadrant.Host.Agent\Quadrant.Host.Agent.csproj" ReferenceOutputAssembly="false" Private="false" OutputItemType="HostAgentOutput" />
     <ProjectReference Include="..\Quadrant.Host.Service\Quadrant.Host.Service.csproj" ReferenceOutputAssembly="false" Private="false" OutputItemType="HostServiceOutput" />
