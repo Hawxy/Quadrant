@@ -44,7 +44,7 @@ Each stream has a window thread and a render thread. The media receive thread co
   - The latest datagram is repeated 10 ms after a change, then every 50 ms while anything is held and every 500 ms otherwise.
   - Mouse moves arriving within a millisecond of the last datagram are merged.
   - When a window loses focus, or the session ends, everything held is released.
-- **Cursor.** The host polls `GetCursorInfo` every 16 ms. It sends each new cursor's image once, in ICONINFO form (an AND mask plus colour, or AND and XOR masks for monochrome cursors, which can invert the screen), then a `CursorState` whenever the cursor or its visibility changes. The client builds real cursors with `CreateIconIndirect` and shows the host's cursor over the stream.
+- **Cursor.** The host polls `GetCursorInfo` every 16 ms. It sends each new cursor's image once, in ICONINFO form (an AND mask plus colour, or AND and XOR masks for monochrome cursors, which can invert the screen), then a `CursorState` whenever the cursor or its visibility changes. The client builds real cursors with `CreateIconIndirect` and shows the host's cursor over the stream. Each window makes it at the picture's scale (`CursorCache`), so it covers as much of the picture as it does of the host's screen: a 200% host's 64-pixel cursor in a picture shown at half size is 32 pixels. Colour cursors are averaged over the area each pixel covers; monochrome ones, which can invert the screen, take the nearest pixel. Within a pixel of the host's size, the host's own image is used.
 
 `Quadrant.Host.Agent serve --input log` prints the input instead of injecting it, for testing a client against the host's own desktop.
 
@@ -172,7 +172,7 @@ Loopback on one machine (RTX 5070 Ti), with the host agent and the client tool b
 - Measure glass to glass: the host draws a timestamp pattern and the client reads it back after present, per the plan's verification section.
 - Check the keyboard by hand, and run everything between two machines. The hook ignores injected keys, so keys can only be tested with a real keyboard.
 - Click through the shell's pairing and monitor dialogs by hand; tests cover the `RemoteSession` code they call.
-- Cursors larger than about 126x126 are not forwarded (the client shows its default cursor); animated cursors show their first frame; cursors are not scaled with the picture.
+- Cursors larger than about 126x126 are not forwarded (the client shows its default cursor); animated cursors show their first frame.
 - SendInput applies the host's pointer acceleration to relative motion, so desktop apps see accelerated motion in captured mode; games reading Raw Input are unaffected.
 - Inject input on its own thread if SendInput ever stalls the host's media receive thread.
 - Recovery from a lost D3D11 device has not run: D3D11 has no call that removes a device on purpose, so it needs a real driver reset (`dxcap -forcetdr`, elevated).

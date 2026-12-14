@@ -111,7 +111,7 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
     private long _lastKeyFrameRequest;
     private long _dropped;
 
-    internal StreamView(StreamStarted started, string title, GpuAdapter adapter, InputSender input, ClockSync clock, IStreamViewHost host)
+    internal StreamView(StreamStarted started, string title, GpuAdapter adapter, InputSender input, ClockSync clock, CursorCache cursors, IStreamViewHost host)
     {
         _started = started;
         _title = title;
@@ -122,7 +122,7 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
             _free.TryEnqueue(new PendingFrame());
 
         _overlay = new StreamOverlay(OverlayPreferences.Shared, BuildMenu, () => _wake.Set());
-        _window = new StreamWindow(started.StreamId, title, (int)started.Width, (int)started.Height, input, this, _overlay);
+        _window = new StreamWindow(started.StreamId, title, (int)started.Width, (int)started.Height, input, this, _overlay, cursors);
         (_resizeWidth, _resizeHeight) = _window.InitialClientSize;
         _renderThread = new Thread(Render) { Name = $"Stream render {started.StreamId}", IsBackground = true };
         _renderThread.Start();
@@ -164,7 +164,8 @@ public sealed class StreamView : IStreamWindowEvents, IDisposable
     /// <summary>A line for the user that stays for <paramref name="duration"/> unless another replaces it; any thread.</summary>
     internal void ShowNotice(string text, TimeSpan duration) => _overlay.ShowNotice(text, duration);
 
-    public void SetHostCursor(nint cursor, bool visible) => _window.SetHostCursor(cursor, visible);
+    /// <param name="id">The host's cursor id; 0 shows the default cursor.</param>
+    public void SetHostCursor(uint id, bool visible) => _window.SetHostCursor(id, visible);
 
     /// <summary>Called on the media receive thread.</summary>
     private void OnFrame(byte stream, in ReceivedFrame frame, ReadOnlySpan<byte> temporalUnit)

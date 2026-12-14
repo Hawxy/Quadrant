@@ -564,13 +564,13 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
             }
             else
             {
-                view = new StreamView(started, title, _adapter!, _media!.Input, Clock, this);
+                view = new StreamView(started, title, _adapter!, _media!.Input, Clock, _cursors, this);
                 lock (_lock)
                     _views[started.StreamId] = view;
 
                 _keyboard!.Add(view.Window);
                 var cursor = _cursor;
-                view.SetHostCursor(_cursors.Get(cursor.Id), cursor.Visible);
+                view.SetHostCursor(cursor.Id, cursor.Visible);
                 if (Interlocked.Exchange(ref _heldNotice, null) is { } held)
                     view.ShowNotice(held);
             }
@@ -714,9 +714,8 @@ public sealed class RemoteSession : IAsyncDisposable, IStreamViewHost
     private void ApplyCursor(CursorState state)
     {
         _cursor = state;
-        var cursor = _cursors.Get(state.Id);
         foreach (var view in Views)
-            view.SetHostCursor(cursor, state.Visible);
+            view.SetHostCursor(state.Id, state.Visible);
     }
 
     void IStreamViewHost.RequestKeyFrame(byte stream, long droppedFrame) =>

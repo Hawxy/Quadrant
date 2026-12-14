@@ -71,7 +71,8 @@ internal sealed unsafe class StreamWindow
     private bool _fullScreen;
     private RECT _windowedRect;
     private WINDOW_STYLE _windowedStyle;
-    private nint _hostCursor;
+    private readonly CursorCache _cursors;
+    private uint _hostCursorId;
     private bool _hostCursorVisible = true;
     private int _mouseX;
     private int _mouseY;
@@ -82,8 +83,9 @@ internal sealed unsafe class StreamWindow
     private int _videoWidth;
     private int _videoHeight;
 
-    public StreamWindow(byte stream, string title, int videoWidth, int videoHeight, InputSender input, IStreamWindowEvents events, StreamOverlay overlay)
+    public StreamWindow(byte stream, string title, int videoWidth, int videoHeight, InputSender input, IStreamWindowEvents events, StreamOverlay overlay, CursorCache cursors)
     {
+        _cursors = cursors;
         _stream = stream;
         _title = title;
         _videoWidth = videoWidth;
@@ -128,10 +130,10 @@ internal sealed unsafe class StreamWindow
     /// <summary>The window's client size when it was created, for the presenter's first back buffer.</summary>
     public (int Width, int Height) InitialClientSize { get; private set; }
 
-    /// <summary>The cursor the host shows; any thread.</summary>
-    public void SetHostCursor(nint cursor, bool visible)
+    /// <summary>The cursor the host shows, by the host's id; any thread.</summary>
+    public void SetHostCursor(uint id, bool visible)
     {
-        Volatile.Write(ref _hostCursor, cursor);
+        Volatile.Write(ref _hostCursorId, id);
         Volatile.Write(ref _hostCursorVisible, visible);
         PInvoke.PostMessage(_hwnd, AppCursor, default, default);
     }
@@ -521,15 +523,22 @@ internal sealed unsafe class StreamWindow
 
     private void ApplyCursor()
     {
-        var cursor = Volatile.Read(ref _hostCursor);
         if (!_captured && _overlay.WantsCursor(_mouseX, _mouseY))
             PInvoke.SetCursor(s_arrow);
         else if (_captured || !Volatile.Read(ref _hostCursorVisible))
             PInvoke.SetCursor(HCURSOR.Null);
-        else if (cursor != 0)
+        else if (_cursors.Get(Volatile.Read(ref _hostCursorId), PictureScale()) is var cursor and not 0)
             PInvoke.SetCursor(new HCURSOR(cursor));
         else
             PInvoke.SetCursor(s_arrow);
+    }
+
+    /// <summary>Window pixels per pixel of the host's monitor, as the picture is shown, so the cursor covers as much of it as on the host.</summary>
+    private double PictureScale()
+    {
+        var videoWidth = Volatile.Read(ref _videoWidth);
+        var (_, _, width, _) = Video.StreamLayout.Fit(_clientWidth, _clientHeight, videoWidth, Volatile.Read(ref _videoHeight));
+        return videoWidth > 0 && width > 0 ? (double)width / videoWidth : 1;
     }
 
     /// <summary>Window thread.</summary>
