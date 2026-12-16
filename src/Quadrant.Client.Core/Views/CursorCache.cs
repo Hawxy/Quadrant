@@ -26,7 +26,7 @@ internal sealed unsafe class CursorCache : IDisposable
         lock (_lock)
         {
             Retire(shape.Id);
-            _shapes[shape.Id] = shape;
+            _shapes[shape.Id] = shape.Color.Length == 0 ? ToColor(shape) : shape;
         }
     }
 
@@ -62,37 +62,71 @@ internal sealed unsafe class CursorCache : IDisposable
     }
 
     /// <summary>
-    /// The cursor at another size. Colour pixels are averaged over the area each new pixel covers, weighted by how
-    /// opaque they are. A monochrome cursor takes the nearest pixel, since its masks can invert the screen.
+    /// A monochrome cursor as a colour one. Pixels that invert the screen do not show over the stream's flip-model
+    /// swap chain (the host's I-beam is made only of them), so they become black with a white outline, which shows on
+    /// any picture.
+    /// </summary>
+    internal static CursorShape ToColor(CursorShape shape)
+    {
+        int width = shape.Width, height = shape.Height;
+        var stride = CursorShape.MaskStride(width);
+        var mask = new byte[stride * height];
+        var color = new byte[width * height * 4];
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                var and = Bit(shape.Mask, stride, x, y);
+                var xor = Bit(shape.Mask, stride, x, height + y);
+                var pixel = ((y * width) + x) * 4;
+                if (!and)
+                    Opaque(color, pixel, xor ? (byte)255 : (byte)0);
+                else if (xor)
+                    Opaque(color, pixel, 0);
+                else if (NextToInverted(shape, stride, x, y))
+                    Opaque(color, pixel, 255);
+                else
+                    SetBit(mask, stride, x, y);
+            }
+        }
+
+        return new CursorShape(shape.Id, shape.HotX, shape.HotY, shape.Width, shape.Height, mask, color);
+    }
+
+    private static void Opaque(byte[] color, int pixel, byte shade)
+    {
+        color.AsSpan(pixel, 3).Fill(shade);
+        color[pixel + 3] = 255;
+    }
+
+    /// <summary>Whether any of a monochrome cursor's eight pixels around (x, y) inverts the screen.</summary>
+    private static bool NextToInverted(CursorShape shape, int stride, int x, int y)
+    {
+        int width = shape.Width, height = shape.Height;
+        for (var ny = Math.Max(0, y - 1); ny <= Math.Min(height - 1, y + 1); ny++)
+        {
+            for (var nx = Math.Max(0, x - 1); nx <= Math.Min(width - 1, x + 1); nx++)
+            {
+                if (Bit(shape.Mask, stride, nx, ny) && Bit(shape.Mask, stride, nx, height + ny))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The cursor at another size: pixels are averaged over the area each new pixel covers, weighted by how opaque
+    /// they are. Takes colour cursors only (<see cref="Add"/> converts monochrome ones).
     /// </summary>
     internal static CursorShape Scale(CursorShape shape, int width, int height)
     {
         int sourceWidth = shape.Width, sourceHeight = shape.Height;
-        var monochrome = shape.Color.Length == 0;
         var sourceStride = CursorShape.MaskStride(sourceWidth);
         var stride = CursorShape.MaskStride(width);
-        var mask = new byte[stride * CursorShape.MaskRows(height, monochrome)];
+        var mask = new byte[stride * height];
         var hotX = (ushort)Math.Clamp((int)Math.Round(shape.HotX * (double)width / sourceWidth), 0, width - 1);
         var hotY = (ushort)Math.Clamp((int)Math.Round(shape.HotY * (double)height / sourceHeight), 0, height - 1);
-
-        if (monochrome)
-        {
-            // The AND rows, then the XOR rows.
-            for (var half = 0; half < 2; half++)
-            {
-                for (var y = 0; y < height; y++)
-                {
-                    var sourceRow = (half * sourceHeight) + Nearest(y, height, sourceHeight);
-                    for (var x = 0; x < width; x++)
-                    {
-                        if (Bit(shape.Mask, sourceStride, Nearest(x, width, sourceWidth), sourceRow))
-                            SetBit(mask, stride, x, (half * height) + y);
-                    }
-                }
-            }
-
-            return new CursorShape(shape.Id, hotX, hotY, (ushort)width, (ushort)height, mask, []);
-        }
 
         // Without any alpha, the AND mask says which pixels show.
         var hasAlpha = false;
@@ -145,8 +179,6 @@ internal sealed unsafe class CursorCache : IDisposable
         return new CursorShape(shape.Id, hotX, hotY, (ushort)width, (ushort)height, mask, color);
     }
 
-    private static int Nearest(int target, int targetSize, int sourceSize) => Math.Min((int)((target + 0.5) * sourceSize / targetSize), sourceSize - 1);
-
     private static bool Bit(byte[] mask, int stride, int x, int y) => (mask[(y * stride) + (x >> 3)] & (0x80 >> (x & 7))) != 0;
 
     private static void SetBit(byte[] mask, int stride, int x, int y) => mask[(y * stride) + (x >> 3)] |= (byte)(0x80 >> (x & 7));
@@ -154,37 +186,32 @@ internal sealed unsafe class CursorCache : IDisposable
     private static nint Create(CursorShape shape)
     {
         int width = shape.Width, height = shape.Height;
-        var monochrome = shape.Color.Length == 0;
-        var maskRows = CursorShape.MaskRows(height, monochrome);
-        if (width == 0 || height == 0 || shape.Mask.Length < CursorShape.MaskStride(width) * maskRows || (!monochrome && shape.Color.Length < width * height * 4))
+        if (width == 0 || height == 0 || shape.Mask.Length < CursorShape.MaskStride(width) * height || shape.Color.Length < width * height * 4)
             return 0;
 
         HBITMAP mask, color = HBITMAP.Null;
         fixed (byte* bits = shape.Mask)
-            mask = PInvoke.CreateBitmap(width, maskRows, 1, 1, bits);
+            mask = PInvoke.CreateBitmap(width, height, 1, 1, bits);
 
         try
         {
-            if (!monochrome)
+            var info = new BITMAPINFO
             {
-                var info = new BITMAPINFO
+                bmiHeader = new BITMAPINFOHEADER
                 {
-                    bmiHeader = new BITMAPINFOHEADER
-                    {
-                        biSize = (uint)sizeof(BITMAPINFOHEADER),
-                        biWidth = width,
-                        biHeight = -height,
-                        biPlanes = 1,
-                        biBitCount = 32,
-                    },
-                };
-                void* pixels;
-                color = PInvoke.CreateDIBSection(HDC.Null, &info, DIB_USAGE.DIB_RGB_COLORS, &pixels, default, 0);
-                if (color.IsNull)
-                    return 0;
+                    biSize = (uint)sizeof(BITMAPINFOHEADER),
+                    biWidth = width,
+                    biHeight = -height,
+                    biPlanes = 1,
+                    biBitCount = 32,
+                },
+            };
+            void* pixels;
+            color = PInvoke.CreateDIBSection(HDC.Null, &info, DIB_USAGE.DIB_RGB_COLORS, &pixels, default, 0);
+            if (color.IsNull)
+                return 0;
 
-                shape.Color.AsSpan(0, width * height * 4).CopyTo(new Span<byte>(pixels, width * height * 4));
-            }
+            shape.Color.AsSpan(0, width * height * 4).CopyTo(new Span<byte>(pixels, width * height * 4));
 
             var icon = new ICONINFO { fIcon = false, xHotspot = shape.HotX, yHotspot = shape.HotY, hbmMask = mask, hbmColor = color };
             return (nint)PInvoke.CreateIconIndirect(&icon).Value;

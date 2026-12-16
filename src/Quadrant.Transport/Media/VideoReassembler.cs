@@ -273,13 +273,14 @@ public sealed class VideoReassembler
 
     /// <summary>
     /// One-way delay includes the clock offset between the machines, so only its rise above the recent minimum
-    /// (over the last five to ten seconds) is meaningful: that is the queue building on the path.
+    /// (over the last five to ten seconds) is meaningful: that is the queue building on the path. After a gap of two
+    /// windows (an idle monitor sends nothing) the old minimum is dropped, as the clocks have drifted since.
     /// </summary>
     private void RecordDelay(long delayMicros, long timestamp)
     {
         if (timestamp - _baselineStart >= BaselineWindow)
         {
-            _minDelayPrevious = _minDelayCurrent;
+            _minDelayPrevious = timestamp - _baselineStart >= 2 * BaselineWindow ? long.MaxValue : _minDelayCurrent;
             _minDelayCurrent = long.MaxValue;
             _baselineStart = timestamp;
         }

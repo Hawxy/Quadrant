@@ -5,9 +5,10 @@ namespace Quadrant.Transport.Congestion;
 /// <summary>
 /// Sets one session's total video bitrate and FEC level from the client's feedback, in the style of delay-based
 /// congestion control. A queue that keeps growing on the path, or packet loss above 10%, cuts the rate by 15% (at
-/// most every 300 ms). Loss between 2% and 10% holds it, since random loss (Wi-Fi) is not relieved by sending less;
-/// parity, which follows the smoothed loss, deals with it. Otherwise, one second after the last cut, the rate climbs
-/// about 10% a second back towards the maximum. Single-threaded.
+/// most every 300 ms). One second after the last cut, the rate climbs about 10% a second back towards the maximum.
+/// Loss between 2% and 10% stops it climbing past the rate a queue last cut it from, since random loss (Wi-Fi) is
+/// neither relieved by sending less nor caused by sending more; parity, which follows the smoothed loss, deals with
+/// it. Single-threaded.
 /// </summary>
 public sealed class BitrateController
 {
@@ -26,6 +27,9 @@ public sealed class BitrateController
     private long _minBps;
     private long _requestedMax;
     private double _target;
+
+    /// <summary>The highest rate loss between 2% and 10% may climb to: where a queue last cut from, or where heavy loss cut to.</summary>
+    private double _lossCeiling;
     private long _lastDecrease = long.MinValue / 2;
     private int _queueIntervals;
 
@@ -37,6 +41,7 @@ public sealed class BitrateController
         _minBps = Math.Min(minBps, maxBps);
         _fecFloor = Math.Clamp(fecFloorPercent, 0, MaxFecPercent);
         _target = maxBps;
+        _lossCeiling = maxBps;
         TargetBps = maxBps;
         FecPercent = _fecFloor;
     }
@@ -65,6 +70,7 @@ public sealed class BitrateController
             _maxBps = requested;
             _minBps = Math.Min(_floorBps, requested);
             _target = requested;
+            _lossCeiling = requested;
             ceilingChanged = true;
         }
 
@@ -80,19 +86,22 @@ public sealed class BitrateController
             Loss += LossSmoothing * (((double)lost / (received + lost)) - Loss);
 
         _queueIntervals = queue > QueueThresholdMicros ? _queueIntervals + 1 : 0;
-        var congested = _queueIntervals >= 2 || Loss > HeavyLoss;
-        if (congested)
+        var heavyLoss = Loss > HeavyLoss;
+        if (_queueIntervals >= 2 || heavyLoss)
         {
             if (nowMicros - _lastDecrease >= DecreaseSpacingMicros)
             {
+                _lossCeiling = heavyLoss ? Math.Max(_minBps, _target * DecreaseFactor) : Math.Max(_lossCeiling, _target);
                 _target = Math.Max(_minBps, _target * DecreaseFactor);
                 _lastDecrease = nowMicros;
                 Decreases++;
             }
         }
-        else if (nowMicros - _lastDecrease >= HoldAfterDecreaseMicros && received > 0 && Loss <= ModerateLoss)
+        else if (nowMicros - _lastDecrease >= HoldAfterDecreaseMicros && received > 0)
         {
-            _target = Math.Min(_maxBps, _target * (1 + (IncreasePerSecond * intervalMicros / 1_000_000.0)));
+            var limit = Loss <= ModerateLoss ? _maxBps : Math.Min(_maxBps, _lossCeiling);
+            if (_target < limit)
+                _target = Math.Min(limit, _target * (1 + (IncreasePerSecond * intervalMicros / 1_000_000.0)));
         }
 
         var fec = _fecFloor == 0 ? 0 : Math.Clamp(_fecFloor + (int)Math.Round(Loss * 300), _fecFloor, MaxFecPercent);

@@ -47,22 +47,52 @@ public class BitrateControllerTests
     }
 
     [Test]
-    public async Task Random_loss_below_ten_percent_holds_the_rate_instead_of_cutting_it()
+    public async Task Random_loss_below_ten_percent_neither_cuts_the_rate_nor_stops_it_recovering_from_a_queue()
     {
         var controller = new BitrateController(Max, 2_000_000, 10);
         var now = 0L;
         controller.OnFeedback(now += Interval, Interval, [Report(framesLost: 1)]);
         await Assert.That(controller.TargetBps).IsEqualTo(Max);
 
-        controller.OnFeedback(now += Interval, Interval, [Report(queue: 15_000)]);
-        controller.OnFeedback(now += Interval, Interval, [Report(queue: 15_000)]);
-        var cut = controller.TargetBps;
-        for (var i = 0; i < 200; i++)
+        // Queue spikes cut the rate again and again while 5% of packets are lost.
+        for (var spike = 0; spike < 10; spike++)
+        {
+            controller.OnFeedback(now += Interval, Interval, [Report(queue: 15_000, received: 950, lost: 50)]);
+            controller.OnFeedback(now += Interval, Interval, [Report(queue: 15_000, received: 950, lost: 50)]);
+            for (var i = 0; i < 40; i++)
+                controller.OnFeedback(now += Interval, Interval, [Report(received: 950, lost: 50, framesLost: 1)]);
+        }
+
+        await Assert.That(controller.Decreases).IsEqualTo(10);
+        for (var i = 0; i < 400; i++)
             controller.OnFeedback(now += Interval, Interval, [Report(received: 950, lost: 50, framesLost: 1)]);
+
+        await Assert.That(controller.TargetBps).IsEqualTo(Max);
+        await Assert.That(controller.FecPercent).IsEqualTo(25);
+    }
+
+    [Test]
+    public async Task After_heavy_loss_random_loss_holds_the_rate_where_it_was_cut()
+    {
+        var controller = new BitrateController(Max, 2_000_000, 10);
+        var now = 0L;
+        while (controller.Loss <= 0.10)
+            controller.OnFeedback(now += Interval, Interval, [Report(received: 800, lost: 200)]);
+
+        while (controller.Loss > 0.05)
+            controller.OnFeedback(now += Interval, Interval, [Report(received: 970, lost: 30)]);
+
+        var cut = controller.TargetBps;
+        for (var i = 0; i < 400; i++)
+            controller.OnFeedback(now += Interval, Interval, [Report(received: 970, lost: 30)]);
 
         await Assert.That(cut).IsLessThan(Max);
         await Assert.That(controller.TargetBps).IsEqualTo(cut);
-        await Assert.That(controller.FecPercent).IsEqualTo(25);
+
+        for (var i = 0; i < 400; i++)
+            controller.OnFeedback(now += Interval, Interval, [Report()]);
+
+        await Assert.That(controller.TargetBps).IsEqualTo(Max);
     }
 
     [Test]

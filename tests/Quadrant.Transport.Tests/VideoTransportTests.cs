@@ -92,6 +92,24 @@ public class VideoTransportTests
     }
 
     [Test]
+    public async Task Clock_drift_over_an_idle_gap_is_not_reported_as_a_queue()
+    {
+        using var link = new Link(fecPercent: 10);
+        for (var i = 0; i < 10; i++)
+            link.Send(i, i - 1, Content(3000, i));
+
+        // Two idle minutes, over which the client's clock gains 12 ms on the host's (100 ppm).
+        link.Idle(Ticks(120_000));
+        link.HostClockLagMicros = 12_000;
+        for (var i = 10; i < 20; i++)
+            link.Send(i, i - 1, Content(3000, i));
+
+        link.Receiver.TakeFeedback();
+        link.Send(20, 19, Content(3000, 20));
+        await Assert.That(link.Receiver.TakeFeedback().QueueDelayMicros).IsLessThan(1000);
+    }
+
+    [Test]
     public async Task Sending_and_reassembling_does_not_allocate()
     {
         using var link = new Link(fecPercent: 10) { Drop = header => header.Frame % 7 == 0 && header.Shard == 2, Record = false };
@@ -188,10 +206,16 @@ public class VideoTransportTests
 
         public long Clock { get; private set; } = Stopwatch.GetTimestamp();
 
+        /// <summary>How far the host's clock is behind the client's, which one-way delays include.</summary>
+        public long HostClockLagMicros { get; set; }
+
+        public void Idle(long ticks) => Clock += ticks;
+
         public void Send(long frame, long reference, byte[] temporalUnit)
         {
             Clock += Ticks(4);
-            _packetizer.Send(frame, new FrameInfo(reference, WireClock.ToMicros(Clock), WireClock.ToMicros(Clock)), temporalUnit);
+            var host = WireClock.ToMicros(Clock) - HostClockLagMicros;
+            _packetizer.Send(frame, new FrameInfo(reference, host, host), temporalUnit);
         }
 
         void IDatagramSender.Send(ReadOnlySpan<byte> datagram)

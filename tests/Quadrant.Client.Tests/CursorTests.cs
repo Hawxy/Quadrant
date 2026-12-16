@@ -45,24 +45,52 @@ public class CursorTests
     }
 
     [Test]
-    public async Task A_monochrome_cursor_grows_by_repeating_pixels_in_both_masks()
+    public async Task A_monochrome_cursor_becomes_colour_with_inverting_pixels_outlined()
     {
-        // 2x2 AND mask then XOR mask: only the top-left pixel is set in each.
-        var stride = CursorShape.MaskStride(2);
-        var mask = new byte[stride * 4];
-        mask[0] = 0x80;
-        mask[2 * stride] = 0x80;
-        var shape = new CursorShape(1, 0, 0, 2, 2, mask, []);
+        // 4x1. AND mask: 0, 0, 1, 1. XOR mask: 0, 1, 1, 0. So black, white, invert, transparent.
+        var stride = CursorShape.MaskStride(4);
+        var mask = new byte[stride * 2];
+        mask[0] = 0x30;
+        mask[stride] = 0x60;
+        var shape = new CursorShape(1, 2, 0, 4, 1, mask, []);
 
-        var doubled = CursorCache.Scale(shape, 4, 4);
+        var color = CursorCache.ToColor(shape);
 
-        var doubledStride = CursorShape.MaskStride(4);
-        await Assert.That(doubled.Mask.Length).IsEqualTo(doubledStride * 8);
-        await Assert.That(doubled.Mask[0]).IsEqualTo((byte)0xC0);
-        await Assert.That(doubled.Mask[doubledStride]).IsEqualTo((byte)0xC0);
-        await Assert.That(doubled.Mask[2 * doubledStride]).IsEqualTo((byte)0);
-        await Assert.That(doubled.Mask[4 * doubledStride]).IsEqualTo((byte)0xC0);
-        await Assert.That(doubled.Mask[6 * doubledStride]).IsEqualTo((byte)0);
+        await Assert.That((color.Width, color.Height, color.HotX, color.HotY)).IsEqualTo(((ushort)4, (ushort)1, (ushort)2, (ushort)0));
+        await Assert.That(color.Mask.Length).IsEqualTo(stride);
+        await Assert.That(color.Color.Length).IsEqualTo(4 * 4);
+
+        // Black, white, black for the inverting pixel, then white where the transparent pixel borders it.
+        await Assert.That(Convert.ToHexString(color.Color)).IsEqualTo("000000FF" + "FFFFFFFF" + "000000FF" + "FFFFFFFF");
+        await Assert.That(color.Mask[0]).IsEqualTo((byte)0);
+    }
+
+    [Test]
+    public async Task A_monochrome_pixel_away_from_inverting_ones_stays_transparent()
+    {
+        // 3x1, all transparent except an inverting pixel on the left.
+        var stride = CursorShape.MaskStride(3);
+        var mask = new byte[stride * 2];
+        mask[0] = 0xE0;
+        mask[stride] = 0x80;
+
+        var color = CursorCache.ToColor(new CursorShape(1, 0, 0, 3, 1, mask, []));
+
+        await Assert.That(color.Color[11]).IsEqualTo((byte)0);
+        await Assert.That(color.Mask[0]).IsEqualTo((byte)0x20);
+    }
+
+    [Test]
+    public async Task A_monochrome_cursor_is_made_at_any_size()
+    {
+        using var cache = new CursorCache();
+        var mask = new byte[CursorShape.MaskStride(32) * 64];
+        mask.AsSpan(0, mask.Length / 2).Fill(0xFF);
+        mask[(mask.Length / 2) + 10] = 0x18;
+        cache.Add(new CursorShape(1, 8, 9, 32, 32, mask, []));
+
+        await Assert.That(cache.Get(1, 1)).IsNotEqualTo(0);
+        await Assert.That(cache.Get(1, 1.5)).IsNotEqualTo(0);
     }
 
     [Test]

@@ -132,9 +132,9 @@ A frame's payload is a 24-byte `FrameInfo` (reference frame, or -1 for a key fra
 
 `BitrateController` owns the session's total rate, starting at the lower of the host's `--max-mbps` and the client's ceiling, and splits it across streams by pixel rate.
 
-- **Cut:** the one-way delay rising more than 10 ms above its recent minimum for two feedback intervals, or smoothed loss above 10%, cuts the rate by 15%, at most every 300 ms.
-- **Hold:** loss between 2% and 10% holds the rate, since sending less does not help random loss.
-- **Climb:** otherwise, one second after the last cut, the rate climbs about 10% a second.
+- **Cut:** the one-way delay rising more than 10 ms above its recent minimum for two feedback intervals, or smoothed loss above 10%, cuts the rate by 15%, at most every 300 ms. The minimum covers the last five to ten seconds of frames. After an idle gap longer than that, the client starts a new minimum, since the two clocks drift apart (100 ppm is 12 ms over two minutes).
+- **Climb:** one second after the last cut, the rate climbs about 10% a second.
+- **Random loss:** loss between 2% and 10% neither cuts the rate nor stops it climbing back to where queue growth cut it from, since random loss is neither relieved by sending less nor caused by sending more. It does stop the rate climbing past a level that loss above 10% cut it to.
 - **Parity:** follows smoothed loss, from the client's floor up to 50%.
 
 ## Running
@@ -189,4 +189,4 @@ Loopback on one machine (RTX 5070 Ti; `DISPLAY3` 3440x1440 at 280 Hz, `DISPLAY2`
 - Reconnect across a change of the host's address: the client reconnects to the address it had, not through discovery.
 - Check which address discovery resolves to between two machines, and on hosts with VPN adapters.
 - Try a TPM key for the host once Schannel can use one for the server side, or when the service runs on a machine-key path that might behave differently.
-- Audio datagrams (Phase 4) reuse the header and key scheme with their own type.
+- Audio datagrams (Phase 4) reuse the header and key scheme with their own type; see [audio.md](audio.md).
