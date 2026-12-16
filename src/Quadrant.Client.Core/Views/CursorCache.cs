@@ -26,7 +26,7 @@ internal sealed unsafe class CursorCache : IDisposable
         lock (_lock)
         {
             Retire(shape.Id);
-            _shapes[shape.Id] = shape.Color.Length == 0 ? ToColor(shape) : shape;
+            _shapes[shape.Id] = HasAlpha(shape) ? shape : ToArgb(shape);
         }
     }
 
@@ -61,53 +61,85 @@ internal sealed unsafe class CursorCache : IDisposable
         return Math.Abs(scaled - width) <= 1 ? width : Math.Clamp(scaled, 1, MaxSize);
     }
 
+    private static bool HasAlpha(CursorShape shape)
+    {
+        for (var i = 3; i < shape.Color.Length; i += 4)
+        {
+            if (shape.Color[i] != 0)
+                return true;
+        }
+
+        return false;
+    }
+
     /// <summary>
-    /// A monochrome cursor as a colour one. Pixels that invert the screen do not show over the stream's flip-model
-    /// swap chain (the host's I-beam is made only of them), so they become black with a white outline, which shows on
-    /// any picture.
+    /// A cursor without alpha (monochrome, or colour drawn through its AND mask) as one with alpha. Such a cursor can
+    /// invert the screen where its AND bit is set and its XOR bit or colour is not, and inverting pixels do not show
+    /// over the stream's flip-model swap chain (the I-beam is made only of them). They become black with a white
+    /// outline, which shows on any picture.
     /// </summary>
-    internal static CursorShape ToColor(CursorShape shape)
+    internal static CursorShape ToArgb(CursorShape shape)
     {
         int width = shape.Width, height = shape.Height;
+        var monochrome = shape.Color.Length == 0;
         var stride = CursorShape.MaskStride(width);
         var mask = new byte[stride * height];
         var color = new byte[width * height * 4];
+        var inverted = new bool[width * height];
         for (var y = 0; y < height; y++)
         {
             for (var x = 0; x < width; x++)
             {
+                var index = (y * width) + x;
+                var pixel = index * 4;
                 var and = Bit(shape.Mask, stride, x, y);
-                var xor = Bit(shape.Mask, stride, x, height + y);
-                var pixel = ((y * width) + x) * 4;
+                var lit = monochrome ? Bit(shape.Mask, stride, x, height + y) : (shape.Color[pixel] | shape.Color[pixel + 1] | shape.Color[pixel + 2]) != 0;
                 if (!and)
-                    Opaque(color, pixel, xor ? (byte)255 : (byte)0);
-                else if (xor)
-                    Opaque(color, pixel, 0);
-                else if (NextToInverted(shape, stride, x, y))
-                    Opaque(color, pixel, 255);
-                else
-                    SetBit(mask, stride, x, y);
+                {
+                    if (monochrome)
+                        color.AsSpan(pixel, 3).Fill(lit ? (byte)255 : (byte)0);
+                    else
+                        shape.Color.AsSpan(pixel, 3).CopyTo(color.AsSpan(pixel));
+
+                    color[pixel + 3] = 255;
+                }
+                else if (lit)
+                {
+                    inverted[index] = true;
+                    color[pixel + 3] = 255;
+                }
+            }
+        }
+
+        // Outlines the inverting pixels, then masks out what stays transparent.
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                var pixel = ((y * width) + x) * 4;
+                if (color[pixel + 3] != 0)
+                    continue;
+
+                if (NextToInverted(inverted, width, height, x, y))
+                {
+                    color.AsSpan(pixel, 4).Fill(255);
+                    continue;
+                }
+
+                SetBit(mask, stride, x, y);
             }
         }
 
         return new CursorShape(shape.Id, shape.HotX, shape.HotY, shape.Width, shape.Height, mask, color);
     }
 
-    private static void Opaque(byte[] color, int pixel, byte shade)
+    private static bool NextToInverted(bool[] inverted, int width, int height, int x, int y)
     {
-        color.AsSpan(pixel, 3).Fill(shade);
-        color[pixel + 3] = 255;
-    }
-
-    /// <summary>Whether any of a monochrome cursor's eight pixels around (x, y) inverts the screen.</summary>
-    private static bool NextToInverted(CursorShape shape, int stride, int x, int y)
-    {
-        int width = shape.Width, height = shape.Height;
         for (var ny = Math.Max(0, y - 1); ny <= Math.Min(height - 1, y + 1); ny++)
         {
             for (var nx = Math.Max(0, x - 1); nx <= Math.Min(width - 1, x + 1); nx++)
             {
-                if (Bit(shape.Mask, stride, nx, ny) && Bit(shape.Mask, stride, nx, height + ny))
+                if (inverted[(ny * width) + nx])
                     return true;
             }
         }
@@ -117,21 +149,15 @@ internal sealed unsafe class CursorCache : IDisposable
 
     /// <summary>
     /// The cursor at another size: pixels are averaged over the area each new pixel covers, weighted by how opaque
-    /// they are. Takes colour cursors only (<see cref="Add"/> converts monochrome ones).
+    /// they are. Takes cursors with alpha only (<see cref="Add"/> converts the others).
     /// </summary>
     internal static CursorShape Scale(CursorShape shape, int width, int height)
     {
         int sourceWidth = shape.Width, sourceHeight = shape.Height;
-        var sourceStride = CursorShape.MaskStride(sourceWidth);
         var stride = CursorShape.MaskStride(width);
         var mask = new byte[stride * height];
         var hotX = (ushort)Math.Clamp((int)Math.Round(shape.HotX * (double)width / sourceWidth), 0, width - 1);
         var hotY = (ushort)Math.Clamp((int)Math.Round(shape.HotY * (double)height / sourceHeight), 0, height - 1);
-
-        // Without any alpha, the AND mask says which pixels show.
-        var hasAlpha = false;
-        for (var i = 3; i < sourceWidth * sourceHeight * 4 && !hasAlpha; i += 4)
-            hasAlpha = shape.Color[i] != 0;
 
         var color = new byte[width * height * 4];
         var stepX = (double)sourceWidth / width;
@@ -150,7 +176,7 @@ internal sealed unsafe class CursorCache : IDisposable
                     {
                         var weight = coverY * (Math.Min(right, sx + 1) - Math.Max(left, sx));
                         var pixel = ((sy * sourceWidth) + sx) * 4;
-                        var opaque = hasAlpha ? shape.Color[pixel + 3] / 255.0 : Bit(shape.Mask, sourceStride, sx, sy) ? 0 : 1;
+                        var opaque = shape.Color[pixel + 3] / 255.0;
                         area += weight;
                         opacity += opaque * weight;
                         blue += shape.Color[pixel] * opaque * weight;
@@ -168,10 +194,8 @@ internal sealed unsafe class CursorCache : IDisposable
                     color[target + 2] = (byte)Math.Round(red / opacity);
                 }
 
-                if (hasAlpha)
-                    color[target + 3] = (byte)Math.Round(shown * 255);
-
-                if (hasAlpha ? color[target + 3] == 0 : shown < 0.5)
+                color[target + 3] = (byte)Math.Round(shown * 255);
+                if (color[target + 3] == 0)
                     SetBit(mask, stride, x, y);
             }
         }

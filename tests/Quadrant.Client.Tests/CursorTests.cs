@@ -54,7 +54,7 @@ public class CursorTests
         mask[stride] = 0x60;
         var shape = new CursorShape(1, 2, 0, 4, 1, mask, []);
 
-        var color = CursorCache.ToColor(shape);
+        var color = CursorCache.ToArgb(shape);
 
         await Assert.That((color.Width, color.Height, color.HotX, color.HotY)).IsEqualTo(((ushort)4, (ushort)1, (ushort)2, (ushort)0));
         await Assert.That(color.Mask.Length).IsEqualTo(stride);
@@ -74,10 +74,25 @@ public class CursorTests
         mask[0] = 0xE0;
         mask[stride] = 0x80;
 
-        var color = CursorCache.ToColor(new CursorShape(1, 0, 0, 3, 1, mask, []));
+        var color = CursorCache.ToArgb(new CursorShape(1, 0, 0, 3, 1, mask, []));
 
         await Assert.That(color.Color[11]).IsEqualTo((byte)0);
         await Assert.That(color.Mask[0]).IsEqualTo((byte)0x20);
+    }
+
+    [Test]
+    public async Task A_colour_cursor_without_alpha_shows_its_colours_and_outlines_inverting_pixels()
+    {
+        // 4x1 colour, no alpha. AND mask: 0, 1, 1, 1. Colour: red, white (inverts), black (transparent), black.
+        var stride = CursorShape.MaskStride(4);
+        var mask = new byte[stride];
+        mask[0] = 0x70;
+        byte[] pixels = [0, 0, 255, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        var color = CursorCache.ToArgb(new CursorShape(1, 0, 0, 4, 1, mask, pixels));
+
+        await Assert.That(Convert.ToHexString(color.Color)).IsEqualTo("0000FFFF" + "000000FF" + "FFFFFFFF" + "00000000");
+        await Assert.That(color.Mask[0]).IsEqualTo((byte)0x10);
     }
 
     [Test]
