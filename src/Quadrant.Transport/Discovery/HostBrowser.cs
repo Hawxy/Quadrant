@@ -17,9 +17,15 @@ namespace Quadrant.Transport.Discovery;
 public sealed record DiscoveredHost(string Instance, string Name, string Fingerprint, bool PairingOpen, int Version, string Address);
 
 /// <summary>
-/// Finds hosts on the local network over multicast DNS. The browse restarts every few seconds, and a host that stops
-/// answering drops out after <see cref="ExpireAfter"/>. Events are raised on thread-pool threads.
+/// Finds hosts on the local network over multicast DNS. One browse runs for the browser's lifetime (started again
+/// only if Windows ends it), and every <see cref="RefreshInterval"/> each known host is resolved again: a host that
+/// stops answering drops out after <see cref="ExpireAfter"/>. Events are raised on thread-pool threads.
 /// </summary>
+/// <remarks>
+/// Windows answers each browse notification on a thread-pool thread that calls the DNS Client service, and a
+/// browse that is cancelled can leave those calls waiting for good, so the browse is not restarted on a schedule.
+/// No call into Windows is made while holding the lock, which <see cref="Hosts"/> takes on the UI thread.
+/// </remarks>
 public sealed unsafe class HostBrowser : IDisposable
 {
     public static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(5);
@@ -33,7 +39,11 @@ public sealed unsafe class HostBrowser : IDisposable
     private readonly HashSet<string> _resolving = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _timer;
     private Operation? _browse;
+    private bool _browseEnded;
     private bool _disposed;
+
+    /// <summary>1 while a refresh runs, so a slow one makes the next tick skip rather than wait.</summary>
+    private int _refreshing;
 
     public HostBrowser()
     {
@@ -57,41 +67,107 @@ public sealed unsafe class HostBrowser : IDisposable
 
     public void Dispose()
     {
+        Operation? browse;
         lock (_lock)
         {
             if (_disposed)
                 return;
 
             _disposed = true;
-            _timer.Dispose();
-            _browse?.CancelBrowse();
+            browse = _browse;
             _browse = null;
         }
+
+        _timer.Dispose();
+        browse?.CancelBrowse();
     }
 
     private void Refresh()
     {
-        var lost = new List<string>();
-        lock (_lock)
-        {
-            if (_disposed)
-                return;
+        if (Interlocked.Exchange(ref _refreshing, 1) != 0)
+            return;
 
-            _browse?.CancelBrowse();
-            _browse = Operation.Browse(this);
-            var now = Environment.TickCount64;
-            foreach (var (instance, entry) in _hosts)
+        try
+        {
+            RestartBrowseIfEnded();
+
+            var lost = new List<string>();
+            var recheck = new List<string>();
+            lock (_lock)
             {
-                if (now - entry.Seen > (long)ExpireAfter.TotalMilliseconds)
-                    lost.Add(instance);
+                if (_disposed)
+                    return;
+
+                var now = Environment.TickCount64;
+                foreach (var (instance, entry) in _hosts)
+                {
+                    if (now - entry.Seen > (long)ExpireAfter.TotalMilliseconds)
+                        lost.Add(instance);
+                    else if (_resolving.Add(instance))
+                        recheck.Add(instance);
+                }
+
+                foreach (var instance in lost)
+                    _hosts.Remove(instance);
             }
 
+            foreach (var instance in recheck)
+                Resolve(instance);
+
             foreach (var instance in lost)
-                _hosts.Remove(instance);
+                Lost?.Invoke(instance);
+        }
+        finally
+        {
+            Volatile.Write(ref _refreshing, 0);
+        }
+    }
+
+    /// <summary>Starts the browse the first time, and again when Windows ended it with an error.</summary>
+    private void RestartBrowseIfEnded()
+    {
+        Operation? ended;
+        lock (_lock)
+        {
+            if (_disposed || (_browse is not null && !_browseEnded))
+                return;
+
+            ended = _browse;
+            _browse = null;
+            _browseEnded = false;
         }
 
-        foreach (var instance in lost)
-            Lost?.Invoke(instance);
+        ended?.CancelBrowse();
+        var browse = Operation.Browse(this);
+        lock (_lock)
+        {
+            if (!_disposed)
+            {
+                _browse = browse;
+                return;
+            }
+        }
+
+        browse?.CancelBrowse();
+    }
+
+    private void OnBrowseEnded(Operation operation)
+    {
+        lock (_lock)
+        {
+            if (_browse == operation)
+                _browseEnded = true;
+        }
+    }
+
+    /// <summary>Resolves a host the caller added to <see cref="_resolving"/>, and takes it out again if the call fails.</summary>
+    private void Resolve(string fullName)
+    {
+        if (Operation.Resolve(this, fullName))
+            return;
+
+        lock (_lock)
+            _resolving.Remove(fullName);
     }
 
     /// <summary>Browse and resolve calls Windows has not finished with yet, for tests.</summary>
@@ -129,11 +205,7 @@ public sealed unsafe class HostBrowser : IDisposable
                     _hosts[fullName] = known with { Seen = Environment.TickCount64 };
             }
 
-            if (!Operation.Resolve(this, fullName))
-            {
-                lock (_lock)
-                    _resolving.Remove(fullName);
-            }
+            Resolve(fullName);
         }
     }
 
@@ -291,6 +363,8 @@ public sealed unsafe class HostBrowser : IDisposable
             {
                 if (status == 0 && records is not null)
                     operation._browser.OnBrowsed(records);
+                else if (status is not 0 and not ErrorCancelled)
+                    operation._browser.OnBrowseEnded(operation);
             }
             finally
             {

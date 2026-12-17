@@ -7,6 +7,7 @@ namespace Quadrant.Transport.Tests;
 public class DiscoveryTests
 {
     private static readonly string Fingerprint = new string('A', 56) + "12345678";
+    private static readonly string LateFingerprint = new string('B', 56) + "12345678";
 
     [Test]
     public async Task A_browser_finds_an_advertised_host_and_sees_it_change()
@@ -36,6 +37,41 @@ public class DiscoveryTests
             await Task.Delay(100);
 
         await Assert.That(HostBrowser.PendingOperations).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task A_running_browse_finds_a_host_that_starts_advertising_later_and_loses_it_when_it_stops()
+    {
+        var found = new List<DiscoveredHost>();
+        var lost = new List<string>();
+        using (var browser = new HostBrowser())
+        {
+            browser.Found += host => { lock (found) found.Add(host); };
+            browser.Lost += instance => { lock (lost) lost.Add(instance); };
+
+            // Past the browse's first queries, so only the host's own announcement can make it known.
+            await Task.Delay(HostBrowser.RefreshInterval * 2);
+            DiscoveredHost host;
+            using (var advertiser = new HostAdvertiser())
+            {
+                advertiser.Advertise("late discovery test", LateFingerprint, 47998, pairingOpen: false);
+                host = await WaitFor(found, h => h.Fingerprint == LateFingerprint, TimeSpan.FromSeconds(15));
+                await Assert.That(host.Address).EndsWith(":47998");
+            }
+
+            var deadline = DateTime.UtcNow + HostBrowser.ExpireAfter + (HostBrowser.RefreshInterval * 2);
+            while (DateTime.UtcNow < deadline && !Contains(lost, host.Instance))
+                await Task.Delay(100);
+
+            await Assert.That(Contains(lost, host.Instance)).IsTrue();
+            await Assert.That(browser.Hosts.Any(h => h.Fingerprint == LateFingerprint)).IsFalse();
+        }
+
+        static bool Contains(List<string> list, string item)
+        {
+            lock (list)
+                return list.Contains(item, StringComparer.OrdinalIgnoreCase);
+        }
     }
 
     private static async Task<DiscoveredHost> WaitFor(List<DiscoveredHost> found, Func<DiscoveredHost, bool> match, TimeSpan timeout)

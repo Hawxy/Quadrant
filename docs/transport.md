@@ -100,7 +100,9 @@ The host advertises `_quadrant._udp.local` through the Windows mDNS responder (`
   - `name`: the host's name.
   - `fp`: the full certificate fingerprint.
   - `pair`: `1` while the pairing window is open. The host registers again whenever pairing opens or closes.
-- **Browsing.** The browse restarts every 5 s. A host that withdraws (a goodbye with TTL 0) disappears at once, and one that stops answering after 16 s.
+- **Browsing.** One browse runs for as long as the client browses, started again only if Windows ends it. Every 5 s the client resolves each known host again, which also picks up a changed TXT record. A host that withdraws (a goodbye with TTL 0) disappears at once, and one that stops answering after 16 s.
+  - The browse is not restarted on a schedule. Windows answers each browse notification on a thread-pool thread that calls the DNS Client service, and when the browse restarted every 5 s those calls piled up. A client open for 14 hours had 768 threads waiting on them for good.
+  - No call into Windows is made while holding the browser's lock, which the UI thread takes to list the hosts. When the browse restarted under it, listing the hosts took up to 0.8 s, and the UI froze for as long as the DNS Client service took.
 - **Trust.** Discovery is a hint only. Nothing in the advertisement is authenticated: connecting still checks the certificate against the paired fingerprint, or asks for the PIN. A forged advertisement can only cause a failed connection or a PIN prompt.
 - **Opting out.** `serve --discovery off` turns advertising off.
 
