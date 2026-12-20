@@ -12,7 +12,9 @@ Phases 1 and 5 of the plan: the pipeline, and keeping it running through secure 
 | `Quadrant.Host.Agent` | Console process in the interactive session: one pipeline per selected monitor, a status line per stream each second. `serve` streams to a paired client and replays its keyboard and mouse (see [transport.md](transport.md) and [client.md](client.md)); `run` streams locally with optional IVF output. Rebuilds a stream when its monitor changes mode. |
 | `Quadrant.Host.Service` | Windows service (SYSTEM) that keeps one agent running in the console session, restarting it with backoff and moving it when the console session changes. |
 
-Inside a pipeline the GPU queues chain through fences (D3D11 copy → compute convert → video encode), so the CPU waits only for encoded output. The capture thread submits up to the pipeline depth (default 2) ahead of the output thread. Neither thread allocates per frame, under JIT or NativeAOT.
+Inside a pipeline the GPU queues chain through fences (D3D11 copy → compute convert → video encode), so the CPU waits only for encoded output. The capture thread submits up to the pipeline depth (default 2) ahead of the output thread. It waits for a free slot before it acquires an image, so a full pipeline encodes the newest image rather than one that waited while later presents folded into DDA's next.
+
+The agent puts itself in the high GPU scheduling class (`D3DKMTSetProcessSchedulingPriorityClass`), so its copy and conversion do not queue behind a game's frames. As SYSTEM or an elevated administrator it also enables `SeIncreaseBasePriorityPrivilege` and raises the capture device's GPU thread priority to 7. The realtime class is left alone: NVIDIA drivers can freeze encoding or crash with it under hardware-accelerated GPU scheduling. The encoder runs at its fastest speed setting (0) on NVIDIA and Intel; on the RTX 5070 Ti that encodes 3440x1440 at 280 fps in 2.2 ms at p50 instead of 2.8 ms, with luma PSNR within 0.1 dB. Neither thread allocates per frame, under JIT or NativeAOT.
 
 ## Running
 

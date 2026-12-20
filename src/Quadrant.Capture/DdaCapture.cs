@@ -62,7 +62,14 @@ public sealed unsafe class DdaCapture : IDisposable
         _readerValues = new ulong[ringSize];
         try
         {
-            _d3d11 = D3D11Device.Create(adapter);
+            // Only the capture thread uses the device once it is made.
+            _d3d11 = D3D11Device.Create(adapter, multithreadProtected: false);
+
+            // The copy runs ahead of other processes' work in the same scheduling class. Above 0 needs the privilege
+            // GpuScheduling enables, and fails quietly without it.
+            if (GpuScheduling.CanRaiseThreadPriority)
+                _d3d11.As<IDXGIDevice>()?.Object.SetGPUThreadPriority(7);
+
             _d3d11.Object.GetImmediateContext(out var context);
             _context = new ComObject<ID3D11DeviceContext4>((ID3D11DeviceContext4)context);
             _contextPtr = ComInterop.InterfacePointer(_context);

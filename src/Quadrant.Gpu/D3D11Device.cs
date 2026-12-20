@@ -3,8 +3,11 @@ namespace Quadrant.Gpu;
 /// <summary>Creates D3D11 devices for APIs that only accept D3D11, such as Media Foundation transforms and capture.</summary>
 public static unsafe class D3D11Device
 {
-    /// <summary>Creates a video-capable device on the given adapter, multithread-protected as Media Foundation requires.</summary>
-    public static IComObject<ID3D11Device> Create(GpuAdapter adapter)
+    /// <summary>
+    /// Creates a video-capable device on the given adapter. Media Foundation needs it multithread-protected; a device
+    /// used from one thread at a time can skip the lock on every call.
+    /// </summary>
+    public static IComObject<ID3D11Device> Create(GpuAdapter adapter, bool multithreadProtected = true)
     {
         Functions.CreateDXGIFactory2(0, typeof(IDXGIFactory4).GUID, out var factoryPtr).ThrowOnError();
         using var factory = ComInterop.Wrap<IDXGIFactory4>(factoryPtr);
@@ -25,7 +28,8 @@ public static unsafe class D3D11Device
             0).ThrowOnError();
 
         var device = ComInterop.Wrap<ID3D11Device>(devicePtr);
-        device.As<ID3D10Multithread>()?.Object.SetMultithreadProtected(true);
+        if (multithreadProtected)
+            device.As<ID3D10Multithread>()?.Object.SetMultithreadProtected(true);
 
         return device;
     }

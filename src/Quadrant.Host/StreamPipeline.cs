@@ -87,7 +87,7 @@ public sealed class StreamPipeline : IDisposable
                 PipelineDepth = settings.PipelineDepth,
                 ReferenceFrames = settings.ReferenceFrames,
                 RateControl = settings.RateControl ?? (intel ? Av1RateControl.PerFrameQp : Av1RateControl.DriverCbr),
-                QualityVsSpeed = settings.QualityVsSpeed ?? (intel ? 0u : null),
+                QualityVsSpeed = settings.QualityVsSpeed ?? (intel || adapter.Vendor == GpuVendor.Nvidia ? 0u : null),
             });
         }
         catch
@@ -187,8 +187,19 @@ public sealed class StreamPipeline : IDisposable
         try
         {
             using var mmcss = MmcssScope.Enter("Capture");
+            var haveSlot = false;
             for (long index = 0; !_stopping && (_settings.MaxFrames == 0 || index < _settings.MaxFrames);)
             {
+                // A slot comes first, so the image acquired is the newest once the encoder has room for it, rather than
+                // one that waited while later presents folded into DDA's next image.
+                if (!haveSlot)
+                {
+                    if (!WaitForFreeSlot())
+                        break;
+
+                    haveSlot = true;
+                }
+
                 var slot = (int)(index % _inFlight.Length);
                 if (!_capture.TryAcquire(_acquireTimeout, out var captured))
                 {
@@ -201,25 +212,21 @@ public sealed class StreamPipeline : IDisposable
                     if (index == 0 || !(_keyFrameRequested || Volatile.Read(ref _pendingRecovery) >= 0))
                         continue;
 
-                    if (!WaitForFreeSlot())
-                        break;
-
                     // Nothing changed on the monitor, so encode the previous image again.
                     var now = Stopwatch.GetTimestamp();
                     var previous = _inFlight[(int)((index - 1) % _inFlight.Length)].Target;
                     _inFlight[slot] = new InFlight(index, new CapturedFrame(-1, 0, now, now, 0), 0, previous);
                     Submit(previous, index, 0, 0);
+                    haveSlot = false;
                     index++;
                     continue;
                 }
-
-                if (!WaitForFreeSlot())
-                    break;
 
                 var converted = _converter.Convert(captured.Slot, slot, _capture.FencePointer, captured.FenceValue);
                 _capture.SetReader(captured.Slot, _converter.Queue, converted);
                 _inFlight[slot] = new InFlight(index, captured, converted, _targetPtrs[slot]);
                 Submit(_targetPtrs[slot], index, _converter.Queue.FencePointer, converted);
+                haveSlot = false;
                 index++;
                 Volatile.Write(ref _captureAllocated, GC.GetAllocatedBytesForCurrentThread() - baseline);
             }

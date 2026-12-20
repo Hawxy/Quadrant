@@ -6,9 +6,10 @@ namespace Quadrant.Transport.Media;
 
 /// <summary>
 /// Cuts one stream's frames into encrypted datagrams with Reed-Solomon parity (see <see cref="VideoShardHeader"/>) and
-/// sends them in order: each block's data shards, then its parity. Shards are sized so a frame needs the fewest
-/// datagrams and pads less than one byte per shard. Runs on the stream's output thread and does not allocate once its
-/// buffers have grown to the largest frame.
+/// sends them in order: each block's data shards, then its parity, which is computed only once the data shards are on
+/// their way. Shards are sized so a frame needs the fewest datagrams and pads less than one byte per shard, so every
+/// datagram of a frame has the same length and they go to the sender in batches. Runs on the stream's output thread
+/// and does not allocate once its buffers have grown to the largest frame.
 /// </summary>
 public sealed class VideoPacketizer : IDisposable
 {
@@ -16,13 +17,15 @@ public sealed class VideoPacketizer : IDisposable
     private readonly PacketCipher _cipher;
     private readonly IDatagramSender _sender;
     private readonly int _maxShard;
-    private readonly byte[] _datagram;
+    private readonly byte[] _batch;
     private readonly byte[] _parity;
     private readonly StrongBox<ulong> _sequence;
     private byte[] _payload;
     private int _fecPercent;
     private long _newestFrame = -1;
     private long _bytes;
+    private int _datagramLength;
+    private int _batchLength;
 
     /// <param name="cipher">Seals this stream's datagrams; the packetizer owns it.</param>
     /// <param name="maxDatagram">Largest UDP payload to send.</param>
@@ -37,7 +40,7 @@ public sealed class VideoPacketizer : IDisposable
         _stream = stream;
         _cipher = cipher;
         _sender = sender;
-        _datagram = new byte[maxDatagram];
+        _batch = new byte[Math.Max(maxDatagram, MediaSocket.MaxBatchBytes / maxDatagram * maxDatagram)];
 
         // Room for a full block of parity, so raising the FEC level never allocates.
         _parity = new byte[ReedSolomon.MaxShards * _maxShard];
@@ -79,23 +82,30 @@ public sealed class VideoPacketizer : IDisposable
 
         var fec = FecPercent;
         var blocks = BlockCount(shards, fec);
+        _datagramLength = VideoShardHeader.PayloadOffset + shardSize + MediaPacket.TagLength;
         var first = 0;
         for (var b = 0; b < blocks; b++)
         {
             var dataShards = (shards / blocks) + (b < shards % blocks ? 1 : 0);
             var parityShards = ParityShards(dataShards, fec);
             var data = payload.Slice(first * shardSize, dataShards * shardSize);
-            var parity = _parity.AsSpan(0, parityShards * shardSize);
-            ReedSolomon.Encode(data, dataShards, parity, parityShards, shardSize);
-            for (var i = 0; i < dataShards + parityShards; i++)
+            for (var i = 0; i < dataShards; i++)
+                Queue(new VideoShardHeader(frame, payloadLength, (ushort)first, (byte)i, (byte)dataShards, (byte)parityShards), data.Slice(i * shardSize, shardSize));
+
+            // The data shards do not depend on the parity, so they leave before it is computed.
+            Flush();
+            if (parityShards > 0)
             {
-                var shard = i < dataShards ? data.Slice(i * shardSize, shardSize) : parity.Slice((i - dataShards) * shardSize, shardSize);
-                SendShard(new VideoShardHeader(frame, payloadLength, (ushort)first, (byte)i, (byte)dataShards, (byte)parityShards), shard);
+                var parity = _parity.AsSpan(0, parityShards * shardSize);
+                ReedSolomon.Encode(data, dataShards, parity, parityShards, shardSize);
+                for (var j = 0; j < parityShards; j++)
+                    Queue(new VideoShardHeader(frame, payloadLength, (ushort)first, (byte)(dataShards + j), (byte)dataShards, (byte)parityShards), parity.Slice(j * shardSize, shardSize));
             }
 
             first += dataShards;
         }
 
+        Flush();
         Volatile.Write(ref _newestFrame, frame);
     }
 
@@ -114,14 +124,26 @@ public sealed class VideoPacketizer : IDisposable
         }
     }
 
-    private void SendShard(in VideoShardHeader header, ReadOnlySpan<byte> shard)
+    /// <summary>Seals one shard into the next datagram of the batch, sending the batch once another would not fit.</summary>
+    private void Queue(in VideoShardHeader header, ReadOnlySpan<byte> shard)
     {
-        var datagram = _datagram.AsSpan();
+        var datagram = _batch.AsSpan(_batchLength, _datagramLength);
         MediaPacket.WriteHeader(datagram, PacketType.Video, _stream, _sequence.Value++);
         header.Write(datagram[MediaPacket.HeaderLength..]);
-        var length = _cipher.Seal(datagram, VideoShardHeader.PayloadOffset, shard);
-        _sender.Send(datagram[..length]);
-        Volatile.Write(ref _bytes, _bytes + length);
+        _cipher.Seal(datagram, VideoShardHeader.PayloadOffset, shard);
+        _batchLength += _datagramLength;
+        if (_batchLength + _datagramLength > _batch.Length)
+            Flush();
+    }
+
+    private void Flush()
+    {
+        if (_batchLength == 0)
+            return;
+
+        _sender.SendBatch(_batch.AsSpan(0, _batchLength), _datagramLength);
+        Volatile.Write(ref _bytes, _bytes + _batchLength);
+        _batchLength = 0;
     }
 
     /// <summary>Call once the stream's sender has stopped.</summary>

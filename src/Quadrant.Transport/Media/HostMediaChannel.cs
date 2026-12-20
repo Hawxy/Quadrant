@@ -94,6 +94,13 @@ public sealed class HostMediaChannel : IDisposable, IDatagramSender
             _socket.Send(datagram, client);
     }
 
+    /// <summary>Sends equal-sized datagrams to the client's address once known, in one call where the stack can split them; any thread.</summary>
+    public void SendBatch(ReadOnlySpan<byte> datagrams, int datagramLength)
+    {
+        if (ClientAddress is { } client)
+            _socket.SendSegmented(datagrams, datagramLength, client);
+    }
+
     private void SendStatus(byte stream, long newestFrame)
     {
         var datagram = _statusDatagram.AsSpan();

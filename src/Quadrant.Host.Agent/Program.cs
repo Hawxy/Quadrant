@@ -1,6 +1,7 @@
 using System.Runtime;
 using Quadrant.Capture;
 using Quadrant.Gpu;
+using Quadrant.Interop;
 
 namespace Quadrant.Host.Agent;
 
@@ -20,13 +21,23 @@ internal static class Program
             case "list":
                 return List();
             case "run":
+                RaiseGpuPriority();
                 return RunCommand.Execute(args.AsSpan(1));
             case "serve":
+                RaiseGpuPriority();
                 return ServeCommand.Execute(args.AsSpan(1));
             default:
                 Console.Error.WriteLine($"Unknown command '{command}'. Commands: serve, run, list");
                 return 1;
         }
+    }
+
+    /// <summary>Keeps capture and conversion from queueing behind a game's GPU work.</summary>
+    private static void RaiseGpuPriority()
+    {
+        var raised = GpuScheduling.RaiseProcessPriority();
+        var threads = GpuScheduling.CanRaiseThreadPriority ? "raised" : "normal (needs SYSTEM or an elevated administrator)";
+        Console.WriteLine($"GPU scheduling: {(raised ? "high" : "normal")} process priority, {threads} capture priority.");
     }
 
     private static int List()

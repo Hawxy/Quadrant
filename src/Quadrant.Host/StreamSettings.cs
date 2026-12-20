@@ -26,7 +26,10 @@ public sealed record StreamSettings
     /// <summary>Rate control, or null to choose by GPU: per-frame QP on Intel, the driver's CBR elsewhere.</summary>
     public Av1RateControl? RateControl { get; init; }
 
-    /// <summary>The driver's encode speed setting, or null to choose by GPU: the fastest (0) on Intel, the driver default elsewhere.</summary>
+    /// <summary>
+    /// The driver's encode speed setting, or null to choose by GPU: the fastest (0) on Intel and NVIDIA, the driver
+    /// default elsewhere. On NVIDIA, 0 encodes 3440x1440 about 0.5 ms faster than the default at the same PSNR.
+    /// </summary>
     public uint? QualityVsSpeed { get; init; }
 
     /// <summary>The stream stops by itself after this many frames; 0 runs until <see cref="StreamPipeline.Stop"/>.</summary>

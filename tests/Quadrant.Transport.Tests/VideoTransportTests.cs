@@ -137,6 +137,32 @@ public class VideoTransportTests
     }
 
     [Test]
+    public async Task A_batch_arrives_as_separate_datagrams_in_order()
+    {
+        const int count = 30;
+        const int last = 200;
+        using var receiver = new MediaSocket();
+        using var sender = new MediaSocket();
+        var batch = new byte[(MaxDatagram * (count - 1)) + last];
+        for (var i = 0; i < batch.Length; i++)
+            batch[i] = (byte)(i / MaxDatagram);
+
+        sender.SendSegmented(batch, MaxDatagram, MediaSocket.AddressOf(System.Net.IPAddress.Loopback, receiver.Port));
+
+        var buffer = new byte[2048];
+        var from = MediaSocket.NewAddress();
+        for (var i = 0; i < count; i++)
+        {
+            var length = receiver.Receive(buffer, from, 1_000_000);
+            await Assert.That(length).IsEqualTo(i < count - 1 ? MaxDatagram : last);
+            await Assert.That(buffer.AsSpan(0, length).IndexOfAnyExcept((byte)i)).IsEqualTo(-1);
+        }
+
+        await Assert.That(receiver.Receive(buffer, from, 1000)).IsEqualTo(0);
+        await Assert.That(sender.SegmentationOffload).IsTrue();
+    }
+
+    [Test]
     public async Task A_reused_stream_id_carries_on_its_datagram_numbers()
     {
         // The datagram header is the AES-GCM nonce, so a stream id that comes back must not start again at zero.

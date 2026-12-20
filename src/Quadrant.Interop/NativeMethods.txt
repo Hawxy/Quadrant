@@ -53,3 +53,6 @@ SDDL_REVISION_1
 WIN32_ERROR
 GetNamedPipeClientSessionId
 GetNamedPipeServerProcessId
+LookupPrivilegeValue
+AdjustTokenPrivileges
+TOKEN_PRIVILEGES
